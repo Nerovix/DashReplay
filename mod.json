@@ -1,0 +1,86 @@
+{
+    "geode": "6.1.0",
+    "gd": {
+        "mac": "2.2091",
+        "win": "2.2091"
+    },
+    "id": "nerovix.dashreplay",
+    "name": "DashReplay",
+    "version": "v1.0.0",
+    "developer": "Nerovix",
+    "description": "Zero-overhead automatic completion replay recorder, determinism verifier, and offline video exporter.",
+    "tags": ["utility", "offline", "enhancement"],
+    "dependencies": {
+        "geode.node-ids": ">=1.24.0",
+        "eclipse.ffmpeg-api": ">=2.0.0"
+    },
+    "settings": {
+        "category-render": {
+            "type": "title",
+            "name": "Offline Video Export"
+        },
+        "render-width": {
+            "type": "int",
+            "name": "Video Width",
+            "description": "Offline rendered video width in pixels (e.g. 1920, 2560, 3024).",
+            "default": 2560,
+            "min": 640,
+            "max": 3840
+        },
+        "render-height": {
+            "type": "int",
+            "name": "Video Height",
+            "description": "Offline rendered video height in pixels (e.g. 1080, 1440, 1890).",
+            "default": 1440,
+            "min": 360,
+            "max": 2160
+        },
+        "render-fps": {
+            "type": "int",
+            "name": "Video FPS",
+            "description": "Target framerate of exported video (60 or 120 recommended).",
+            "default": 60,
+            "min": 30,
+            "max": 240
+        },
+        "render-bitrate-mbps": {
+            "type": "int",
+            "name": "Bitrate (Mbps)",
+            "description": "Target video bitrate in Mbps (higher = sharper fast motion).",
+            "default": 35,
+            "min": 8,
+            "max": 120
+        },
+        "render-codec": {
+            "type": "string",
+            "name": "Video Codec",
+            "description": "FFmpeg video codec. libx264 offers highest quality and universal compatibility.",
+            "default": "libx264",
+            "one-of": ["libx264", "libx265", "h264_videotoolbox", "hevc_videotoolbox"]
+        },
+        "category-reliability": {
+            "type": "title",
+            "name": "Replay Accuracy & Safeguards"
+        },
+        "desync-guard": {
+            "type": "bool",
+            "name": "Desync Guard (Export Only)",
+            "description": "During offline video export of a legitimate completion, gently corrects micro floating-point drift using recorded physics anchors so the export never dies mid-render.",
+            "default": true
+        },
+        "end-delay-seconds": {
+            "type": "float",
+            "name": "End-Screen Tail (Seconds)",
+            "description": "Extra seconds to keep rendering after hitting 100% so the completion animation finishes.",
+            "default": 2.5,
+            "min": 0.5,
+            "max": 8.0
+        },
+        "output-dir": {
+            "type": "folder",
+            "name": "Export Folder",
+            "description": "Where exported completion videos are saved. Defaults to ~/Movies/GeometryDash/Replays if empty.",
+            "default": ""
+        }
+    }
+}

@@ -1,0 +1,176 @@
+#include "ReplayData.hpp"
+
+#include <Geode/Geode.hpp>
+#include <fstream>
+
+using namespace geode::prelude;
+
+namespace dashreplay {
+
+namespace {
+constexpr uint32_t kReplayMagic = 0x50525244; // 'DRRP'
+constexpr uint32_t kReplayVersion = 1;
+
+std::string sanitizeKey(int32_t levelID, std::string const& levelName) {
+    if (levelID > 0) {
+        return fmt::format("lvl_{}", levelID);
+    }
+    std::string clean;
+    for (char c : levelName) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') {
+            clean.push_back(c);
+        }
+    }
+    if (clean.empty()) clean = "local";
+    return fmt::format("local_{}", clean);
+}
+
+template <typename T>
+void writePod(std::ofstream& out, T const& v) {
+    out.write(reinterpret_cast<char const*>(&v), sizeof(T));
+}
+
+template <typename T>
+bool readPod(std::ifstream& in, T& v) {
+    return static_cast<bool>(in.read(reinterpret_cast<char*>(&v), sizeof(T)));
+}
+
+void writeString(std::ofstream& out, std::string const& s) {
+    uint32_t len = static_cast<uint32_t>(s.size());
+    writePod(out, len);
+    if (len > 0) out.write(s.data(), len);
+}
+
+bool readString(std::ifstream& in, std::string& s) {
+    uint32_t len = 0;
+    if (!readPod(in, len) || len > 4096) return false;
+    s.resize(len);
+    if (len > 0 && !in.read(s.data(), len)) return false;
+    return true;
+}
+} // namespace
+
+std::filesystem::path getReplayDir() {
+    std::filesystem::path dir = std::filesystem::path(Mod::get()->getSaveDir().c_str()) / "replays";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+std::filesystem::path getCompletionReplayPath(int32_t levelID, std::string const& levelName) {
+    return getReplayDir() / (sanitizeKey(levelID, levelName) + "_completion.drp");
+}
+
+std::filesystem::path getPracticeReplayPath(int32_t levelID, std::string const& levelName) {
+    return getReplayDir() / (sanitizeKey(levelID, levelName) + "_practice.drp");
+}
+
+bool saveReplayToFile(ReplayData const& replay, std::filesystem::path const& path) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    auto tmpPath = path;
+    tmpPath += ".tmp";
+
+    std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    writePod(out, kReplayMagic);
+    writePod(out, kReplayVersion);
+
+    writePod(out, replay.levelID);
+    writeString(out, replay.levelName);
+    writeString(out, replay.author);
+    writePod(out, replay.rngSeed);
+    writePod(out, replay.recordedAtUnix);
+    writePod(out, replay.tps);
+    writePod(out, replay.durationSeconds);
+    writePod(out, replay.totalSteps);
+    writePod(out, replay.wasCBFActive);
+    writePod(out, replay.isCompleted);
+    writePod(out, replay.isPractice);
+    writePod(out, replay.maxPercent);
+
+    uint32_t inputCount = static_cast<uint32_t>(replay.inputs.size());
+    writePod(out, inputCount);
+    if (inputCount > 0) {
+        out.write(reinterpret_cast<char const*>(replay.inputs.data()), inputCount * sizeof(InputEvent));
+    }
+
+    uint32_t randCount = static_cast<uint32_t>(replay.randoms.size());
+    writePod(out, randCount);
+    if (randCount > 0) {
+        out.write(reinterpret_cast<char const*>(replay.randoms.data()), randCount * sizeof(RandomEvent));
+    }
+
+    uint32_t anchorCount = static_cast<uint32_t>(replay.anchors.size());
+    writePod(out, anchorCount);
+    if (anchorCount > 0) {
+        out.write(reinterpret_cast<char const*>(replay.anchors.data()), anchorCount * sizeof(PhysicsAnchor));
+    }
+
+    out.flush();
+    bool ok = out.good();
+    out.close();
+
+    if (!ok) {
+        std::filesystem::remove(tmpPath, ec);
+        return false;
+    }
+
+    std::filesystem::rename(tmpPath, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmpPath, path, ec);
+    }
+    return !ec;
+}
+
+std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return std::nullopt;
+
+    uint32_t magic = 0, version = 0;
+    if (!readPod(in, magic) || magic != kReplayMagic) return std::nullopt;
+    if (!readPod(in, version) || version != kReplayVersion) return std::nullopt;
+
+    ReplayData replay;
+    if (!readPod(in, replay.levelID)) return std::nullopt;
+    if (!readString(in, replay.levelName)) return std::nullopt;
+    if (!readString(in, replay.author)) return std::nullopt;
+    if (!readPod(in, replay.rngSeed)) return std::nullopt;
+    if (!readPod(in, replay.recordedAtUnix)) return std::nullopt;
+    if (!readPod(in, replay.tps)) return std::nullopt;
+    if (!readPod(in, replay.durationSeconds)) return std::nullopt;
+    if (!readPod(in, replay.totalSteps)) return std::nullopt;
+    if (!readPod(in, replay.wasCBFActive)) return std::nullopt;
+    if (!readPod(in, replay.isCompleted)) return std::nullopt;
+    if (!readPod(in, replay.isPractice)) return std::nullopt;
+    if (!readPod(in, replay.maxPercent)) return std::nullopt;
+
+    uint32_t inputCount = 0;
+    if (!readPod(in, inputCount) || inputCount > 5'000'000) return std::nullopt;
+    replay.inputs.resize(inputCount);
+    if (inputCount > 0 && !in.read(reinterpret_cast<char*>(replay.inputs.data()), inputCount * sizeof(InputEvent))) {
+        return std::nullopt;
+    }
+
+    uint32_t randCount = 0;
+    if (!readPod(in, randCount) || randCount > 1'000'000) return std::nullopt;
+    replay.randoms.resize(randCount);
+    if (randCount > 0 && !in.read(reinterpret_cast<char*>(replay.randoms.data()), randCount * sizeof(RandomEvent))) {
+        return std::nullopt;
+    }
+
+    uint32_t anchorCount = 0;
+    if (!readPod(in, anchorCount) || anchorCount > 1'000'000) return std::nullopt;
+    replay.anchors.resize(anchorCount);
+    if (anchorCount > 0 && !in.read(reinterpret_cast<char*>(replay.anchors.data()), anchorCount * sizeof(PhysicsAnchor))) {
+        return std::nullopt;
+    }
+
+    return replay;
+}
+
+} // namespace dashreplay
