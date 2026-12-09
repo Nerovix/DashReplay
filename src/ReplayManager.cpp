@@ -32,6 +32,23 @@ std::string timestampNow() {
     std::strftime(buf, sizeof(buf), "%Y-%m-%d_%H-%M-%S", &tmBuf);
     return std::string(buf);
 }
+
+void deferQuitPlayLayer(PlayLayer* pl) {
+    if (!pl) return;
+    geode::queueInMainThread([plRef = Ref<PlayLayer>(pl)]() {
+        if (PlayLayer::get() == plRef) {
+            plRef->onQuit();
+        }
+    });
+}
+
+bool isCleanZeroPercentAttempt(PlayLayer* pl) {
+    if (!pl) return false;
+    return !pl->m_isPracticeMode &&
+           !pl->m_isTestMode &&
+           pl->m_startPosObject == nullptr &&
+           pl->m_activatedCheckpoint == nullptr;
+}
 } // namespace
 
 ReplayManager& ReplayManager::get() {
@@ -125,21 +142,40 @@ void ReplayManager::showPendingAlertIfReady() {
     FLAlertLayer::create(alert.first.c_str(), alert.second, "OK")->show();
 }
 
+bool ReplayManager::matchesPendingLevel(GJGameLevel* level) const {
+    if (!level) return false;
+    int32_t id = level->m_levelID.value();
+    if (id != m_pendingReplay.levelID) return false;
+    if (id <= 0 && std::string(level->m_levelName) != m_pendingReplay.levelName) return false;
+    return true;
+}
+
 void ReplayManager::cancelActiveTask(PlayLayer* pl) {
     if (OfflineRenderer::get().isRendering()) {
-        OfflineRenderer::get().stop();
+        OfflineRenderer::get().stop(true, m_desyncCorrections, m_maxDriftPx);
+    } else {
+        // Always ensure FMOD master group is unpaused and DSP detached even if renderer failed to start
+        DSPRecorder::get().stop();
     }
     setCBFSoftDisabled(false);
     m_mode = ManagerMode::Recording;
     m_hasPendingTask = false;
     m_renderHitComplete = false;
+    m_wasPausedInReplay = false;
     m_renderTime = 0.0;
     m_postCompleteTime = 0.0;
+    m_activeReplay.clear();
+    m_stepIndex = 0;
     (void)pl;
 }
 
 void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
+    if (m_hasPendingTask && !matchesPendingLevel(pl->m_level)) {
+        // Discard stale pending task from a different level
+        m_hasPendingTask = false;
+        return;
+    }
     // Pause FMOD master group & attach DSP BEFORE PlayLayer::resetLevel() calls startMusic(),
     // so audio sample 0 aligns strictly with video frame 0 (zero head-start desync!).
     if (m_hasPendingTask && m_pendingMode == ManagerMode::Rendering) {
@@ -150,90 +186,95 @@ void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
 void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
 
-    // If a render/verify task was queued, activate it now!
+    // If a render/verify task was queued for THIS level, activate it now!
     if (m_hasPendingTask) {
-        m_hasPendingTask = false;
-        m_mode = m_pendingMode;
-        m_activeReplay = std::move(m_pendingReplay);
-        m_stepIndex = 0;
-        m_stepAccumDt = 0.0f;
-        m_inputCursor = 0;
-        m_randomCursor = 0;
-        m_anchorCursor = 0;
-        m_maxDriftPx = 0.0f;
-        m_anchorsChecked = 0;
-        m_randomsReplayed = 0;
-        m_desyncCorrections = 0;
-        m_renderTime = 0.0;
-        m_postCompleteTime = 0.0;
-        m_renderHitComplete = false;
-        m_wasPausedInReplay = false;
-        std::memset(m_heldButtons, 0, sizeof(m_heldButtons));
+        if (!matchesPendingLevel(pl->m_level)) {
+            m_hasPendingTask = false;
+        } else {
+            m_hasPendingTask = false;
+            m_mode = m_pendingMode;
+            m_activeReplay = std::move(m_pendingReplay);
+            m_stepIndex = 0;
+            m_stepAccumDt = 0.0f;
+            m_inputCursor = 0;
+            m_randomCursor = 0;
+            m_anchorCursor = 0;
+            m_maxDriftPx = 0.0f;
+            m_anchorsChecked = 0;
+            m_randomsReplayed = 0;
+            m_desyncCorrections = 0;
+            m_renderTime = 0.0;
+            m_postCompleteTime = 0.0;
+            m_renderHitComplete = false;
+            m_wasPausedInReplay = false;
+            std::memset(m_heldButtons, 0, sizeof(m_heldButtons));
 
-        // Lock RNG seed to exact recorded value
-        GameToolbox::fast_srand(m_activeReplay.rngSeed);
+            // Lock RNG seed to exact recorded value
+            GameToolbox::fast_srand(m_activeReplay.rngSeed);
 
-        // Temporarily pause live CBF input polling while our replay injects recorded substeps
-        setCBFSoftDisabled(true);
+            // Temporarily pause live CBF input polling while our replay injects recorded substeps
+            setCBFSoftDisabled(true);
 
-        // Match verify/render frame clock to configured render-fps
-        m_renderFps = static_cast<uint16_t>(std::max<int64_t>(30, Mod::get()->getSettingValue<int64_t>("render-fps")));
+            // Match verify/render frame clock to configured render-fps
+            m_renderFps = static_cast<uint16_t>(std::clamp<int64_t>(Mod::get()->getSettingValue<int64_t>("render-fps"), 30, 240));
 
-        if (m_mode == ManagerMode::Rendering) {
-            RenderConfig cfg;
-            cfg.width = static_cast<uint32_t>(Mod::get()->getSettingValue<int64_t>("render-width"));
-            cfg.height = static_cast<uint32_t>(Mod::get()->getSettingValue<int64_t>("render-height"));
-            cfg.fps = static_cast<uint16_t>(Mod::get()->getSettingValue<int64_t>("render-fps"));
-            cfg.bitrate = Mod::get()->getSettingValue<int64_t>("render-bitrate-mbps") * 1'000'000LL;
-            cfg.codec = Mod::get()->getSettingValue<std::string>("render-codec");
-            m_renderFps = cfg.fps;
-            m_endDelaySeconds = static_cast<float>(Mod::get()->getSettingValue<double>("end-delay-seconds"));
-            m_renderLevelName = pl->m_level->m_levelName;
+            if (m_mode == ManagerMode::Rendering) {
+                RenderConfig cfg;
+                cfg.width = static_cast<uint32_t>(std::clamp<int64_t>(Mod::get()->getSettingValue<int64_t>("render-width"), 640, 3840)) & ~1u;
+                cfg.height = static_cast<uint32_t>(std::clamp<int64_t>(Mod::get()->getSettingValue<int64_t>("render-height"), 360, 2160)) & ~1u;
+                cfg.fps = m_renderFps;
+                cfg.bitrate = std::clamp<int64_t>(Mod::get()->getSettingValue<int64_t>("render-bitrate-mbps"), 8, 120) * 1'000'000LL;
+                cfg.codec = Mod::get()->getSettingValue<std::string>("render-codec");
+                double rawEndDelay = Mod::get()->getSettingValue<double>("end-delay-seconds");
+                m_endDelaySeconds = std::isfinite(rawEndDelay) ? static_cast<float>(std::clamp(rawEndDelay, 0.5, 8.0)) : 2.5f;
+                m_renderLevelName = pl->m_level->m_levelName;
 
-            auto outDir = resolveOutputDir();
-            auto fileName = fmt::format("{}_{}_{}p_{}fps.mp4",
-                sanitizeFilename(m_renderLevelName),
-                timestampNow(),
-                cfg.height,
-                cfg.fps);
-            cfg.outputPath = outDir / fileName;
+                auto outDir = resolveOutputDir();
+                auto fileName = fmt::format("{}_{}_{}p_{}fps.mp4",
+                    sanitizeFilename(m_renderLevelName),
+                    timestampNow(),
+                    cfg.height,
+                    cfg.fps);
+                cfg.outputPath = outDir / fileName;
 
-            uint32_t correctionsSnapshot = 0;
-            (void)correctionsSnapshot;
+                bool started = OfflineRenderer::get().start(cfg, [this](RenderResult res) {
+                    if (res.cancelled && res.errorMessage.empty()) {
+                        return;
+                    }
+                    std::string body;
+                    if (res.success) {
+                        std::string guardNote = (res.desyncCorrections == 0)
+                            ? "<cg>0 corrections (100% pure replay!)</c>"
+                            : fmt::format("<cy>{} micro-corrections applied by Desync Guard</c>", res.desyncCorrections);
+                        body = fmt::format(
+                            "<cg>Video exported successfully!</c>\n\n"
+                            "File: <cl>{}</c>\n"
+                            "Frames: {} | Time: {:.1f}s\n"
+                            "Max drift: {:.2f} px\n"
+                            "Desync Guard: {}",
+                            res.outputPath.string(),
+                            res.framesRendered,
+                            res.elapsedSeconds,
+                            res.maxDriftPx,
+                            guardNote
+                        );
+                    } else {
+                        body = fmt::format("<cr>Export failed:</c>\n{}", res.errorMessage);
+                    }
+                    presentAlert("DashReplay Export", std::move(body));
+                });
 
-            bool started = OfflineRenderer::get().start(cfg, [this](RenderResult res) {
-                std::string body;
-                if (res.success) {
-                    std::string guardNote = (m_desyncCorrections == 0)
-                        ? "<cg>0 corrections (100% pure replay!)</c>"
-                        : fmt::format("<cy>{} micro-corrections applied by Desync Guard</c>", m_desyncCorrections);
-                    body = fmt::format(
-                        "<cg>Video exported successfully!</c>\n\n"
-                        "File: <cl>{}</c>\n"
-                        "Frames: {} | Time: {:.1f}s\n"
-                        "Max drift: {:.2f} px\n"
-                        "Desync Guard: {}",
-                        res.outputPath.string(),
-                        res.framesRendered,
-                        res.elapsedSeconds,
-                        m_maxDriftPx,
-                        guardNote
-                    );
-                } else {
-                    body = fmt::format("<cr>Export failed:</c>\n{}", res.errorMessage);
+                if (!started) {
+                    cancelActiveTask(pl);
+                    presentAlert("DashReplay Export", "<cr>Could not start offline renderer.</c>\nCheck export folder permissions or wait for any previous export to finish.");
+                    deferQuitPlayLayer(pl);
                 }
-                presentAlert("DashReplay Export", std::move(body));
-            });
-
-            if (!started) {
-                cancelActiveTask(pl);
-                FLAlertLayer::create("DashReplay", "<cr>Could not start offline renderer.</c>", "OK")->show();
             }
+            return;
         }
-        return;
     }
 
-    // If we were already verifying/rendering and got reset unexpectedly, stop cleanly
+    // If we were already verifying/rendering and got reset unexpectedly (e.g. Pause -> Restart), stop cleanly
     if (m_mode == ManagerMode::Verifying) {
         finishVerification(pl, true);
         return;
@@ -243,14 +284,17 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
         return;
     }
 
-    // Standard live gameplay: start fresh silent recording for this attempt
-    // Only save Normal Mode 0%-start runs >= 8% as Dry-Run test clips (never mid-level Practice checkpoints!)
-    if (!m_activeReplay.isPractice && !pl->m_isTestMode &&
+    // Standard live gameplay: save previous clean Normal 0%-start attempt >= 8% as Dry-Run clip
+    if (!m_activeReplay.isPractice &&
+        m_activeReplay.levelID == pl->m_level->m_levelID.value() &&
         m_activeReplay.inputs.size() >= 4 && m_activeReplay.maxPercent >= 8 && !m_activeReplay.isCompleted) {
-        m_activeReplay.totalSteps = m_stepIndex;
-        m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
         auto pPath = getPracticeReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
-        saveReplayToFile(m_activeReplay, pPath);
+        auto existing = loadReplayFromFile(pPath);
+        if (!existing || m_activeReplay.maxPercent >= existing->maxPercent) {
+            m_activeReplay.totalSteps = m_stepIndex;
+            m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
+            saveReplayToFile(m_activeReplay, pPath);
+        }
     }
 
     m_activeReplay.clear();
@@ -260,7 +304,7 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
         m_activeReplay.author = am->m_username;
     }
     m_activeReplay.tps = 240.0f;
-    m_activeReplay.isPractice = pl->m_isPracticeMode ? 1 : 0;
+    m_activeReplay.isPractice = isCleanZeroPercentAttempt(pl) ? 0 : 1;
     m_activeReplay.recordedAtUnix = static_cast<int64_t>(std::time(nullptr));
 
     if (auto* cbf = Loader::get()->getLoadedMod("syzzi.click_between_frames")) {
@@ -282,7 +326,7 @@ void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
 
     if (m_mode == ManagerMode::Recording) {
-        if (!pl->m_isPracticeMode && !pl->m_isTestMode) {
+        if (!m_activeReplay.isPractice && isCleanZeroPercentAttempt(pl)) {
             m_activeReplay.isCompleted = 1;
             m_activeReplay.maxPercent = 100;
             m_activeReplay.totalSteps = m_stepIndex;
@@ -322,15 +366,28 @@ void ReplayManager::onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player
 
 void ReplayManager::onPlayLayerQuit(PlayLayer* pl) {
     if (m_mode == ManagerMode::Recording) {
-        if (!m_activeReplay.isPractice && (!pl || !pl->m_isTestMode) &&
+        if (!m_activeReplay.isPractice && pl && pl->m_level &&
+            m_activeReplay.levelID == pl->m_level->m_levelID.value() &&
+            isCleanZeroPercentAttempt(pl) &&
             m_activeReplay.inputs.size() >= 4 && m_activeReplay.maxPercent >= 8 && !m_activeReplay.isCompleted) {
-            m_activeReplay.totalSteps = m_stepIndex;
-            m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
             auto pPath = getPracticeReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
-            saveReplayToFile(m_activeReplay, pPath);
+            auto existing = loadReplayFromFile(pPath);
+            if (!existing || m_activeReplay.maxPercent >= existing->maxPercent) {
+                m_activeReplay.totalSteps = m_stepIndex;
+                m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
+                saveReplayToFile(m_activeReplay, pPath);
+            }
         }
+        m_activeReplay.clear();
+        m_stepIndex = 0;
     } else if (m_mode == ManagerMode::Rendering || m_mode == ManagerMode::Verifying) {
         cancelActiveTask(pl);
+    }
+}
+
+void ReplayManager::onTogglePracticeMode(bool practiceMode) {
+    if (practiceMode && m_mode == ManagerMode::Recording) {
+        m_activeReplay.isPractice = 1;
     }
 }
 
@@ -357,9 +414,22 @@ void ReplayManager::onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt) {
         checkOrCorrectAnchor(bgl);
         injectStepInputsAtBoundary(bgl, m_stepIndex, 0.001f);
 
-        if (m_mode == ManagerMode::Verifying && m_stepIndex >= m_activeReplay.totalSteps && m_activeReplay.totalSteps > 0) {
+        if (m_mode == ManagerMode::Verifying && m_activeReplay.totalSteps > 0) {
+            if (!m_activeReplay.isCompleted && m_stepIndex >= m_activeReplay.totalSteps) {
+                if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
+                    finishVerification(pl, false);
+                }
+            } else if (m_activeReplay.isCompleted && m_stepIndex >= m_activeReplay.totalSteps + 240) {
+                // Completion replay exceeded expected duration by >1s without hitting levelComplete -> desynced!
+                if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
+                    finishVerification(pl, true);
+                }
+            }
+        } else if (m_mode == ManagerMode::Rendering && !m_renderHitComplete &&
+                   m_activeReplay.totalSteps > 0 && m_stepIndex >= m_activeReplay.totalSteps + 240 * 15) {
+            // Hard safety cap so a stuck/stalled render can never loop forever and fill disk
             if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
-                finishVerification(pl, false);
+                finishRendering(pl, true);
             }
         }
     }
@@ -374,6 +444,7 @@ void ReplayManager::onPlayerSubstepAccumulate(PlayerObject* player, float stepDe
 
 void ReplayManager::onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bool isPlayer1) {
     if (m_mode != ManagerMode::Recording || m_injectingInput) return;
+    if (auto* pl = PlayLayer::get(); !pl || pl->m_isPaused) return;
 
     // PlayerObject::update(stepDelta) uses 60Hz-scaled units (0.25 per 240Hz step),
     // whereas GJBaseGameLayer::processCommands(dt) uses seconds (1/240 = 0.004167s).
@@ -497,14 +568,31 @@ bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDel
 
 bool ReplayManager::handleSchedulerUpdate(float dt, std::function<void(float)> const& origUpdate) {
     if (m_inSchedulerStep) return false;
+
+    auto* pl = PlayLayer::get();
+    if (!pl) {
+        // Guarantee pending alerts are delivered even when returning to LevelBrowserLayer / MenuLayer
+        if (m_pendingAlert) {
+            showPendingAlertIfReady();
+        }
+        return false;
+    }
+
     if (m_mode != ManagerMode::Rendering && m_mode != ManagerMode::Verifying) {
         return false;
     }
 
-    auto* pl = PlayLayer::get();
-    if (!pl) {
+    // Let scene transitions (e.g. CCTransitionFade entering PlayLayer) complete at real-time speed
+    // instead of recording 40-60 frozen fade-in frames and shifting audio!
+    auto* dir = CCDirector::sharedDirector();
+    auto* running = dir ? dir->getRunningScene() : nullptr;
+    if (running && typeinfo_cast<CCTransitionScene*>(running) != nullptr) {
+        if (m_mode == ManagerMode::Rendering) {
+            DSPRecorder::get().ensurePaused();
+        }
         return false;
     }
+
     if (pl->m_isPaused) {
         m_wasPausedInReplay = true;
         return false;
@@ -592,7 +680,8 @@ void ReplayManager::checkOrCorrectAnchor(GJBaseGameLayer* bgl) {
     float dy = bgl->m_player1->m_position.y - a.p1y;
     float drift = std::hypot(dx, dy);
     float p2Drift = 0.0f;
-    if (a.isDual && bgl->m_player2) {
+    bool dualActive = a.isDual && bgl->m_gameState.m_isDualMode && bgl->m_player2;
+    if (dualActive) {
         p2Drift = std::hypot(bgl->m_player2->m_position.x - a.p2x, bgl->m_player2->m_position.y - a.p2y);
         if (p2Drift > drift) drift = p2Drift;
     }
@@ -608,16 +697,16 @@ void ReplayManager::checkOrCorrectAnchor(GJBaseGameLayer* bgl) {
             bgl->m_player1->m_position.x = a.p1x;
             bgl->m_player1->m_position.y = a.p1y;
             bgl->m_player1->setPosition({a.p1x, a.p1y});
-            if (!(bgl->m_player1->m_wasRobotJump && bgl->m_player1->m_yVelocity > 1.0 && std::abs(a.p1yVel) < 0.01f)) {
+            if (!(bgl->m_player1->m_wasRobotJump && std::abs(bgl->m_player1->m_yVelocity) > 1.0 && std::abs(a.p1yVel) < 0.01f)) {
                 bgl->m_player1->m_yVelocity = a.p1yVel;
             }
             bgl->m_player1->setRotation(a.p1rot);
         }
-        if (a.isDual && bgl->m_player2 && p2Drift > 6.0f) {
+        if (dualActive && p2Drift > 6.0f) {
             bgl->m_player2->m_position.x = a.p2x;
             bgl->m_player2->m_position.y = a.p2y;
             bgl->m_player2->setPosition({a.p2x, a.p2y});
-            if (!(bgl->m_player2->m_wasRobotJump && bgl->m_player2->m_yVelocity > 1.0 && std::abs(a.p2yVel) < 0.01f)) {
+            if (!(bgl->m_player2->m_wasRobotJump && std::abs(bgl->m_player2->m_yVelocity) > 1.0 && std::abs(a.p2yVel) < 0.01f)) {
                 bgl->m_player2->m_yVelocity = a.p2yVel;
             }
             bgl->m_player2->setRotation(a.p2rot);
@@ -636,8 +725,12 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
     s.stepsReplayed = m_stepIndex;
     s.totalExpectedSteps = m_activeReplay.totalSteps;
 
+    bool wasCBF = (m_activeReplay.wasCBFActive != 0);
     setCBFSoftDisabled(false);
     m_mode = ManagerMode::Recording;
+    m_wasPausedInReplay = false;
+    m_activeReplay.clear();
+    m_stepIndex = 0;
 
     std::string verdict;
     if (!died && m_desyncCorrections == 0 && s.maxDriftPx < 0.5f) {
@@ -654,7 +747,7 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
     std::string body = fmt::format(
         "{}\n\n"
         "Steps verified: {} / {}\n"
-        "Max raw drift: <cy>{:.2f} px</c> ({} anchors)\n"
+        "Max drift: <cy>{:.2f} px</c> ({} anchors)\n"
         "Desync Guard corrections: {}\n"
         "Random triggers locked: {} | CBF: {}",
         verdict,
@@ -662,29 +755,34 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
         s.maxDriftPx, s.anchorsChecked,
         m_desyncCorrections,
         s.randomsReplayed,
-        m_activeReplay.wasCBFActive ? "Yes" : "No"
+        wasCBF ? "Yes" : "No"
     );
 
-    // Queue alert BEFORE pl->onQuit() so it appears cleanly once LevelInfoLayer finishes fading in
+    // Queue alert BEFORE deferred pl->onQuit() so it appears cleanly once LevelInfoLayer finishes fading in
     m_pendingAlert = std::make_pair(std::string("DashReplay Dry-Run Verification"), std::move(body));
 
     if (pl) {
-        pl->onQuit();
+        deferQuitPlayLayer(pl);
     } else {
         showPendingAlertIfReady();
     }
 }
 
 void ReplayManager::finishRendering(PlayLayer* pl, bool diedEarly) {
-    OfflineRenderer::get().stop();
+    OfflineRenderer::get().stop(diedEarly, m_desyncCorrections, m_maxDriftPx);
     setCBFSoftDisabled(false);
     m_mode = ManagerMode::Recording;
     m_renderHitComplete = false;
+    m_wasPausedInReplay = false;
+    uint32_t deathStep = m_stepIndex;
+    m_activeReplay.clear();
+    m_stepIndex = 0;
     if (diedEarly) {
-        log::warn("DashReplay: offline render ended early due to player death at step {}", m_stepIndex);
+        log::warn("DashReplay: offline render ended early at step {}", deathStep);
+        presentAlert("DashReplay Export", fmt::format("<cr>Export aborted:</c>\nReplay desynced or was restarted at step {}.", deathStep));
     }
     if (pl) {
-        pl->onQuit();
+        deferQuitPlayLayer(pl);
     }
 }
 

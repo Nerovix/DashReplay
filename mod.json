@@ -1,12 +1,11 @@
 {
     "geode": "6.1.0",
     "gd": {
-        "mac": "2.2091",
-        "win": "2.2091"
+        "mac": "2.2091"
     },
     "id": "nerovix.dashreplay",
     "name": "DashReplay",
-    "version": "v1.1.4",
+    "version": "v1.2.0",
     "developer": "Nerovix",
     "description": "Zero-overhead automatic completion replay recorder, determinism verifier, and offline video exporter.",
     "tags": ["utility", "offline", "enhancement"],

@@ -35,6 +35,7 @@ private:
     Ref<GJGameLevel> m_level;
     std::optional<ReplayData> m_completion;
     std::optional<ReplayData> m_practice;
+    bool m_submitted = false;
 
     bool initWithLevel(LevelInfoLayer* levelInfo, GJGameLevel* level) {
         if (!Popup::init(410.f, 275.f)) return false;
@@ -120,6 +121,15 @@ private:
     }
 
     void onExport(CCObject*) {
+        if (m_submitted) return;
+        if (OfflineRenderer::get().isBusy() || ReplayManager::get().hasPendingTask()) {
+            FLAlertLayer::create("DashReplay", "A previous export is still finalizing in the background.\nPlease wait a few seconds and try again.", "OK")->show();
+            return;
+        }
+        if (m_levelInfo && m_levelInfo->m_isBusy) {
+            FLAlertLayer::create("DashReplay", "Level page is still loading. Please wait a moment and try again.", "OK")->show();
+            return;
+        }
         if (!m_completion) {
             FLAlertLayer::create("DashReplay", "No saved completion for this level yet.\nBeat the level in Normal Mode first — DashReplay records silently in the background!", "OK")->show();
             return;
@@ -128,6 +138,12 @@ private:
             FLAlertLayer::create("DashReplay", "Please download the level first before exporting.", "OK")->show();
             return;
         }
+        std::string dirErr;
+        if (!OfflineRenderer::checkOutputDirWritable(ReplayManager::resolveOutputDir(), dirErr)) {
+            FLAlertLayer::create("DashReplay", fmt::format("<cr>{}</c>", dirErr), "OK")->show();
+            return;
+        }
+        m_submitted = true;
         auto replay = *m_completion;
         Ref<GJGameLevel> lvl = m_level;
         Ref<LevelInfoLayer> info = m_levelInfo;
@@ -136,6 +152,15 @@ private:
     }
 
     void onVerify(CCObject*) {
+        if (m_submitted) return;
+        if (OfflineRenderer::get().isBusy() || ReplayManager::get().hasPendingTask()) {
+            FLAlertLayer::create("DashReplay", "An export is currently finalizing. Please wait a moment and try again.", "OK")->show();
+            return;
+        }
+        if (m_levelInfo && m_levelInfo->m_isBusy) {
+            FLAlertLayer::create("DashReplay", "Level page is still loading. Please wait a moment and try again.", "OK")->show();
+            return;
+        }
         std::optional<ReplayData> target = m_completion ? m_completion : m_practice;
         if (!target) {
             FLAlertLayer::create("DashReplay", "Play at least 8% in Normal Mode (from 0%) first so DashReplay has a segment to verify.", "OK")->show();
@@ -145,6 +170,7 @@ private:
             FLAlertLayer::create("DashReplay", "Please download the level first before verifying.", "OK")->show();
             return;
         }
+        m_submitted = true;
         auto replay = *target;
         Ref<GJGameLevel> lvl = m_level;
         Ref<LevelInfoLayer> info = m_levelInfo;
@@ -154,8 +180,11 @@ private:
 
     void onOpenFolder(CCObject*) {
         auto dir = ReplayManager::resolveOutputDir();
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
+        std::string dirErr;
+        if (!OfflineRenderer::checkOutputDirWritable(dir, dirErr)) {
+            FLAlertLayer::create("DashReplay", fmt::format("<cr>{}</c>", dirErr), "OK")->show();
+            return;
+        }
         geode::utils::file::openFolder(dir.string());
     }
 };
@@ -185,18 +214,24 @@ class $modify(DRBaseGameLayer, GJBaseGameLayer) {
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
-        ReplayManager::get().onPhysicsStepBegin(this, dt);
+        auto* pl = PlayLayer::get();
+        if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
+            ReplayManager::get().onPhysicsStepBegin(this, dt);
+        }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
-        auto& mgr = ReplayManager::get();
-        if (mgr.isReplaying() && !mgr.isInjectingInput()) {
-            // Ignore accidental live key presses during automated replay/render
-            return;
-        }
-        if (mgr.mode() == ManagerMode::Recording) {
-            mgr.onLiveButton(this, down, button, isPlayer1);
+        auto* pl = PlayLayer::get();
+        if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
+            auto& mgr = ReplayManager::get();
+            if (mgr.isReplaying() && !mgr.isInjectingInput()) {
+                // Ignore accidental live key presses during automated replay/render
+                return;
+            }
+            if (mgr.mode() == ManagerMode::Recording) {
+                mgr.onLiveButton(this, down, button, isPlayer1);
+            }
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
@@ -209,6 +244,10 @@ class $modify(DRPlayerObject, PlayerObject) {
     }
 
     void update(float dt) {
+        if (!PlayLayer::get()) {
+            PlayerObject::update(dt);
+            return;
+        }
         auto& mgr = ReplayManager::get();
         if (mgr.isReplaying()) {
             bool handled = mgr.handlePlayerReplayUpdate(this, dt, [this](float subDt) {
@@ -226,6 +265,11 @@ class $modify(DRPlayLayer, PlayLayer) {
         ReplayManager::get().onPlayLayerBeforeReset(this);
         PlayLayer::resetLevel();
         ReplayManager::get().onPlayLayerReset(this);
+    }
+
+    void togglePracticeMode(bool practiceMode) {
+        PlayLayer::togglePracticeMode(practiceMode);
+        ReplayManager::get().onTogglePracticeMode(practiceMode);
     }
 
     void levelComplete() {
@@ -259,6 +303,7 @@ class $modify(DRPlayLayer, PlayLayer) {
 class $modify(DRRandTrigger, RandTriggerGameObject) {
     int getRandomGroupID() {
         int res = RandTriggerGameObject::getRandomGroupID();
+        if (!PlayLayer::get()) return res;
         return ReplayManager::get().onRandomTrigger(this, res);
     }
 };
@@ -268,6 +313,10 @@ class $modify(DRRandTrigger, RandTriggerGameObject) {
 // ============================================================================
 
 class $modify(DRLevelInfoLayer, LevelInfoLayer) {
+    struct Fields {
+        CCLabelBMFont* m_badge = nullptr;
+    };
+
     bool init(GJGameLevel* level, bool challenge) {
         if (!LevelInfoLayer::init(level, challenge)) return false;
 
@@ -286,12 +335,13 @@ class $modify(DRLevelInfoLayer, LevelInfoLayer) {
                 CircleBaseSize::Medium
             );
 
-            // Tiny determinism risk indicator dot in top-right corner of the button
+            // Tiny determinism risk indicator at bottom of the button
             auto* badge = CCLabelBMFont::create(report.shortBadge().c_str(), "bigFont.fnt");
             badge->setScale(0.24f);
             badge->setColor(report.badgeColor());
             badge->setPosition({circle->getContentSize().width / 2.f, 7.f});
             circle->addChild(badge, 5);
+            m_fields->m_badge = badge;
 
             auto* btn = CCMenuItemSpriteExtra::create(circle, this, menu_selector(DRLevelInfoLayer::onDashReplay));
             btn->setID("dashreplay-button"_spr);
@@ -299,6 +349,15 @@ class $modify(DRLevelInfoLayer, LevelInfoLayer) {
             menu->updateLayout();
         }
         return true;
+    }
+
+    void levelDownloadFinished(GJGameLevel* level) {
+        LevelInfoLayer::levelDownloadFinished(level);
+        if (m_fields->m_badge && level) {
+            auto report = scanLevelDeterminism(level);
+            m_fields->m_badge->setString(report.shortBadge().c_str());
+            m_fields->m_badge->setColor(report.badgeColor());
+        }
     }
 
     void onEnterTransitionDidFinish() {

@@ -30,6 +30,7 @@ public:
 
     ManagerMode mode() const { return m_mode; }
     bool isReplaying() const { return m_mode == ManagerMode::Verifying || m_mode == ManagerMode::Rendering; }
+    bool hasPendingTask() const { return m_hasPendingTask; }
     bool isInjectingInput() const { return m_injectingInput; }
     bool isSplittingSubstep() const { return m_splittingSubstep; }
 
@@ -48,6 +49,7 @@ public:
     void onPlayLayerComplete(PlayLayer* pl);
     void onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player);
     void onPlayLayerQuit(PlayLayer* pl);
+    void onTogglePracticeMode(bool practiceMode);
 
     // Physics / Input / RNG hooks
     void onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt);
@@ -69,6 +71,7 @@ public:
 private:
     ReplayManager() = default;
 
+    bool matchesPendingLevel(GJGameLevel* level) const;
     void setCBFSoftDisabled(bool disabled);
     void recordPhysicsAnchor(GJBaseGameLayer* bgl);
     void checkOrCorrectAnchor(GJBaseGameLayer* bgl);

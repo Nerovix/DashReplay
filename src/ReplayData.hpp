@@ -39,6 +39,10 @@ struct PhysicsAnchor {
     float p2rot = 0.0f;
 };
 
+static_assert(sizeof(InputEvent) == 12 && std::is_trivially_copyable_v<InputEvent>, "InputEvent ABI mismatch");
+static_assert(sizeof(RandomEvent) == 12 && std::is_trivially_copyable_v<RandomEvent>, "RandomEvent ABI mismatch");
+static_assert(sizeof(PhysicsAnchor) == 40 && std::is_trivially_copyable_v<PhysicsAnchor>, "PhysicsAnchor ABI mismatch");
+
 struct ReplayData {
     int32_t levelID = 0;
     std::string levelName;

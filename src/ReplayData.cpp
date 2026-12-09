@@ -1,6 +1,7 @@
 #include "ReplayData.hpp"
 
 #include <Geode/Geode.hpp>
+#include <cmath>
 #include <fstream>
 
 using namespace geode::prelude;
@@ -128,6 +129,10 @@ bool saveReplayToFile(ReplayData const& replay, std::filesystem::path const& pat
 }
 
 std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path) {
+    std::error_code ec;
+    auto fileSize = std::filesystem::file_size(path, ec);
+    if (ec || fileSize < 40) return std::nullopt;
+
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return std::nullopt;
 
@@ -149,15 +154,33 @@ std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path) 
     if (!readPod(in, replay.isPractice)) return std::nullopt;
     if (!readPod(in, replay.maxPercent)) return std::nullopt;
 
+    if (!std::isfinite(replay.tps) || replay.tps <= 0.0f ||
+        !std::isfinite(replay.durationSeconds) || replay.durationSeconds < 0.0f) {
+        return std::nullopt;
+    }
+
+    auto remainingBytes = [&]() -> uint64_t {
+        auto pos = in.tellg();
+        if (pos < 0 || static_cast<uint64_t>(pos) > fileSize) return 0;
+        return fileSize - static_cast<uint64_t>(pos);
+    };
+
     uint32_t inputCount = 0;
     if (!readPod(in, inputCount) || inputCount > 5'000'000) return std::nullopt;
+    if (static_cast<uint64_t>(inputCount) * sizeof(InputEvent) > remainingBytes()) return std::nullopt;
     replay.inputs.resize(inputCount);
     if (inputCount > 0 && !in.read(reinterpret_cast<char*>(replay.inputs.data()), inputCount * sizeof(InputEvent))) {
         return std::nullopt;
     }
+    for (auto& ev : replay.inputs) {
+        if (!std::isfinite(ev.subFrac) || ev.subFrac < 0.0f || ev.subFrac >= 1.0f) {
+            ev.subFrac = 0.0f;
+        }
+    }
 
     uint32_t randCount = 0;
     if (!readPod(in, randCount) || randCount > 1'000'000) return std::nullopt;
+    if (static_cast<uint64_t>(randCount) * sizeof(RandomEvent) > remainingBytes()) return std::nullopt;
     replay.randoms.resize(randCount);
     if (randCount > 0 && !in.read(reinterpret_cast<char*>(replay.randoms.data()), randCount * sizeof(RandomEvent))) {
         return std::nullopt;
@@ -165,9 +188,15 @@ std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path) 
 
     uint32_t anchorCount = 0;
     if (!readPod(in, anchorCount) || anchorCount > 1'000'000) return std::nullopt;
+    if (static_cast<uint64_t>(anchorCount) * sizeof(PhysicsAnchor) > remainingBytes()) return std::nullopt;
     replay.anchors.resize(anchorCount);
     if (anchorCount > 0 && !in.read(reinterpret_cast<char*>(replay.anchors.data()), anchorCount * sizeof(PhysicsAnchor))) {
         return std::nullopt;
+    }
+    for (auto const& a : replay.anchors) {
+        if (!std::isfinite(a.p1x) || !std::isfinite(a.p1y) || !std::isfinite(a.p1yVel) || !std::isfinite(a.p1rot)) {
+            return std::nullopt;
+        }
     }
 
     return replay;

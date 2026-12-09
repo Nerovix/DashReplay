@@ -2,12 +2,14 @@
 
 #include <Geode/utils/string.hpp>
 #include <sstream>
+#include <unordered_map>
 
 using namespace geode::prelude;
 
 namespace dashreplay {
 
 std::string LevelScanReport::shortBadge() const {
+    if (!scannedObjects) return "...";
     switch (risk) {
         case RiskLevel::Low:    return "SAFE";
         case RiskLevel::Medium: return "CHECK";
@@ -17,6 +19,7 @@ std::string LevelScanReport::shortBadge() const {
 }
 
 cocos2d::ccColor3B LevelScanReport::badgeColor() const {
+    if (!scannedObjects) return {190, 190, 190};
     switch (risk) {
         case RiskLevel::Low:    return {80, 225, 110};
         case RiskLevel::Medium: return {255, 200, 60};
@@ -66,17 +69,34 @@ LevelScanReport scanLevelDeterminism(GJGameLevel* level) {
         report.cbfLoaded = !cbf->getSettingValue<bool>("soft-toggle");
     }
 
-    std::string compressed = level->m_levelString;
+    std::string const& compressed = level->m_levelString;
     if (compressed.empty()) {
         report.scannedObjects = false;
         report.risk = report.twoPlayerMode ? RiskLevel::Medium : RiskLevel::Low;
         return report;
     }
 
-    std::string raw = ZipUtils::decompressString(compressed, false, 0);
-    if (raw.empty()) {
-        // Uncompressed local level string
+    // Cache scan results per (levelID, version, levelString size) so opening LevelInfoLayer +
+    // DashReplayPopup on huge 200k-object levels doesn't decompress twice.
+    static std::unordered_map<std::string, LevelScanReport> s_scanCache;
+    std::string cacheKey = fmt::format("{}:{}:{}:{}",
+        level->m_levelID.value(),
+        level->m_levelVersion,
+        compressed.size(),
+        report.cbfLoaded ? 1 : 0);
+    if (auto it = s_scanCache.find(cacheKey); it != s_scanCache.end()) {
+        return it->second;
+    }
+
+    std::string raw;
+    if (compressed.starts_with("kS") || compressed.starts_with("kA")) {
         raw = compressed;
+    } else {
+        raw = ZipUtils::decompressString(compressed, false, 0);
+        if (raw.empty()) {
+            report.scannedObjects = false;
+            return report;
+        }
     }
 
     report.scannedObjects = true;
@@ -148,6 +168,8 @@ LevelScanReport scanLevelDeterminism(GJGameLevel* level) {
     } else {
         report.risk = RiskLevel::Low;
     }
+    if (s_scanCache.size() > 128) s_scanCache.clear();
+    s_scanCache[cacheKey] = report;
     return report;
 }
 
