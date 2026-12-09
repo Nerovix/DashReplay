@@ -12,8 +12,6 @@ enum class ManagerMode {
     Recording,  // Silent passive recording during normal/practice gameplay
     Verifying,  // Fast dry-run verification (measures max drift without encoding video)
     Rendering   // Offline frame-by-frame video export with optional Desync Guard
-    // Pending alert to display cleanly after scene transitions finish
-    std::optional<std::pair<std::string, std::string>> m_pendingAlert;
 };
 
 struct VerifySummary {
@@ -24,8 +22,6 @@ struct VerifySummary {
     uint32_t randomsReplayed = 0;
     uint32_t stepsReplayed = 0;
     uint32_t totalExpectedSteps = 0;
-    // Pending alert to display cleanly after scene transitions finish
-    std::optional<std::pair<std::string, std::string>> m_pendingAlert;
 };
 
 class ReplayManager {
