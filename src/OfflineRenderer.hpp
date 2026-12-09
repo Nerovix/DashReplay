@@ -12,10 +12,10 @@
 namespace dashreplay {
 
 struct RenderConfig {
-    uint32_t width = 2560;
-    uint32_t height = 1440;
-    uint16_t fps = 60;
-    int64_t bitrate = 35'000'000;
+    uint32_t width = 3024;
+    uint32_t height = 1890;
+    uint16_t fps = 120;
+    int64_t bitrate = 65'000'000;
     std::string codec = "hevc_videotoolbox";
     std::filesystem::path outputPath;
 };
@@ -69,8 +69,6 @@ private:
     GLuint m_texture = 0;
     GLint m_oldFBO = 0;
     GLint m_oldRBO = 0;
-    cocos2d::CCDirectorDelegate* m_prevDelegate = nullptr;
-    cocos2d::CCDirectorDelegate* m_ourDelegate = nullptr;
 };
 
 } // namespace dashreplay

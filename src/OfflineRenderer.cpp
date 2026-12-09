@@ -11,21 +11,6 @@ using namespace geode::prelude;
 namespace dashreplay {
 
 namespace {
-class FlipProjectionDelegate : public cocos2d::CCDirectorDelegate {
-public:
-    virtual ~FlipProjectionDelegate() = default;
-    void updateProjection() override {
-        kmGLMatrixMode(KM_GL_PROJECTION);
-        kmGLLoadIdentity();
-        kmMat4 ortho;
-        auto size = CCDirector::sharedDirector()->getWinSize();
-        kmMat4OrthographicProjection(&ortho, 0.f, size.width, size.height, 0.f, -1024.f, 1024.f);
-        kmGLMultMatrix(&ortho);
-        kmGLMatrixMode(KM_GL_MODELVIEW);
-        kmGLLoadIdentity();
-    }
-};
-
 std::string findFFmpegBinary() {
     for (const char* candidate : {
         "/opt/homebrew/bin/ffmpeg",
@@ -122,11 +107,6 @@ bool OfflineRenderer::start(RenderConfig const& config, std::function<void(Rende
     createFBO(config.width, config.height);
     DSPRecorder::get().start();
 
-    auto* director = CCDirector::sharedDirector();
-    m_prevDelegate = director->m_pProjectionDelegate;
-    m_ourDelegate = new FlipProjectionDelegate();
-    director->m_pProjectionDelegate = m_ourDelegate;
-
     m_active.store(true, std::memory_order_release);
 
     std::thread(&OfflineRenderer::workerLoop, this, config, std::move(onFinished)).detach();
@@ -162,9 +142,10 @@ void OfflineRenderer::captureFrame(PlayLayer* playLayer, float renderTimeSeconds
     glClearColor(0.f, 0.f, 0.f, 1.f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    director->setProjection(kCCDirectorProjectionCustom);
-    playLayer->visit();
+    // Render with 100% native unmodified 2D projection so GD 2.2 ShaderLayers & FBOs never invert!
+    // Vertical flip from OpenGL bottom-up pixels is handled cleanly by FFmpeg's vflip filter.
     director->setProjection(kCCDirectorProjection2D);
+    playLayer->visit();
 
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, static_cast<GLsizei>(m_width), static_cast<GLsizei>(m_height), GL_RGBA, GL_UNSIGNED_BYTE, m_captureBuffer.data());
@@ -201,14 +182,7 @@ void OfflineRenderer::stop() {
     DSPRecorder::get().stop();
     setBetterVisualsDisabled(false);
 
-    auto* director = CCDirector::sharedDirector();
-    if (director) {
-        if (director->m_pProjectionDelegate == m_ourDelegate) {
-            director->m_pProjectionDelegate = m_prevDelegate;
-        }
-        delete static_cast<FlipProjectionDelegate*>(m_ourDelegate);
-        m_ourDelegate = nullptr;
-        m_prevDelegate = nullptr;
+    if (auto* director = CCDirector::sharedDirector()) {
         director->setProjection(kCCDirectorProjection2D);
         director->setViewport();
     }
@@ -239,7 +213,7 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
     std::string cmd = fmt::format(
         "{} -y -hide_banner -loglevel error "
         "-f rawvideo -pix_fmt rgba -s {}x{} -r {} -i pipe:0 "
-        "-vf scale=out_color_matrix=bt709:out_range=tv "
+        "-vf vflip,scale=out_color_matrix=bt709:out_range=tv "
         "{} -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv -movflags +faststart {}",
         shellQuote(ffmpegBin),
         config.width,

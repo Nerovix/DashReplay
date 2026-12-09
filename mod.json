@@ -6,7 +6,7 @@
     },
     "id": "nerovix.dashreplay",
     "name": "DashReplay",
-    "version": "v1.1.1",
+    "version": "v1.1.2",
     "developer": "Nerovix",
     "description": "Zero-overhead automatic completion replay recorder, determinism verifier, and offline video exporter.",
     "tags": ["utility", "offline", "enhancement"],
