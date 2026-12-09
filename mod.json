@@ -21,16 +21,16 @@
         "render-width": {
             "type": "int",
             "name": "Video Width",
-            "description": "Offline rendered video width in pixels (e.g. 1920, 2560, 3024).",
-            "default": 2560,
+            "description": "Offline rendered video width in pixels (3024 matches native MacBook Pro 14\" 3K 16:10).",
+            "default": 3024,
             "min": 640,
             "max": 3840
         },
         "render-height": {
             "type": "int",
             "name": "Video Height",
-            "description": "Offline rendered video height in pixels (e.g. 1080, 1440, 1890).",
-            "default": 1440,
+            "description": "Offline rendered video height in pixels (1890 matches native MacBook Pro 14\" 3K 16:10).",
+            "default": 1890,
             "min": 360,
             "max": 2160
         },
@@ -38,15 +38,15 @@
             "type": "int",
             "name": "Video FPS",
             "description": "Target framerate of exported video (60 or 120 recommended).",
-            "default": 60,
+            "default": 120,
             "min": 30,
             "max": 240
         },
         "render-bitrate-mbps": {
             "type": "int",
             "name": "Bitrate (Mbps)",
-            "description": "Target video bitrate in Mbps (higher = sharper fast motion).",
-            "default": 35,
+            "description": "Target video bitrate in Mbps (65 Mbps recommended for 3K 120fps HEVC).",
+            "default": 65,
             "min": 8,
             "max": 120
         },
