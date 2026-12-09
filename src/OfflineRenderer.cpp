@@ -116,7 +116,7 @@ bool OfflineRenderer::start(RenderConfig const& config, std::function<void(Rende
 void OfflineRenderer::captureFrame(PlayLayer* playLayer, float renderTimeSeconds) {
     if (!m_active.load(std::memory_order_acquire) || !playLayer) return;
 
-    DSPRecorder::get().tryUnpause(renderTimeSeconds);
+    DSPRecorder::get().syncToRenderTime(renderTimeSeconds);
 
     auto* director = CCDirector::sharedDirector();
     auto* glView = director->getOpenGLView();

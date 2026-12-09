@@ -43,6 +43,7 @@ public:
     void showPendingAlertIfReady();
 
     // Lifecycle hooks called from Hooks.cpp
+    void onPlayLayerBeforeReset(PlayLayer* pl);
     void onPlayLayerReset(PlayLayer* pl);
     void onPlayLayerComplete(PlayLayer* pl);
     void onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player);

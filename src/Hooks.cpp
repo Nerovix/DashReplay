@@ -223,6 +223,7 @@ class $modify(DRPlayerObject, PlayerObject) {
 
 class $modify(DRPlayLayer, PlayLayer) {
     void resetLevel() {
+        ReplayManager::get().onPlayLayerBeforeReset(this);
         PlayLayer::resetLevel();
         ReplayManager::get().onPlayLayerReset(this);
     }

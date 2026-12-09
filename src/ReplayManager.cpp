@@ -1,4 +1,5 @@
 #include "ReplayManager.hpp"
+#include "DSPRecorder.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -134,6 +135,15 @@ void ReplayManager::cancelActiveTask(PlayLayer* pl) {
     m_renderTime = 0.0;
     m_postCompleteTime = 0.0;
     (void)pl;
+}
+
+void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
+    if (!pl || !pl->m_level) return;
+    // Pause FMOD master group & attach DSP BEFORE PlayLayer::resetLevel() calls startMusic(),
+    // so audio sample 0 aligns strictly with video frame 0 (zero head-start desync!).
+    if (m_hasPendingTask && m_pendingMode == ManagerMode::Rendering) {
+        DSPRecorder::get().prepareAndPauseBeforeMusic();
+    }
 }
 
 void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
