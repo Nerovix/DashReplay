@@ -53,8 +53,8 @@ public:
     // Replay playback inside PlayerObject::update (supports CBF-exact sub-step injection)
     bool handlePlayerReplayUpdate(PlayerObject* player, float stepDelta, std::function<void(float)> const& origUpdate);
 
-    // Offline render frame stepping inside GJBaseGameLayer::update
-    bool handleGameLayerUpdate(GJBaseGameLayer* bgl, float dt, std::function<void(float)> const& origUpdate);
+    // Unified scheduler frame stepping inside CCScheduler::update (syncs animations + physics!)
+    bool handleSchedulerUpdate(float dt, std::function<void(float)> const& origUpdate);
 
     uint32_t currentStep() const { return m_stepIndex; }
     uint32_t renderCorrections() const { return m_desyncCorrections; }
@@ -98,7 +98,8 @@ private:
     uint32_t m_randomsReplayed = 0;
     uint32_t m_desyncCorrections = 0;
 
-    // Offline rendering frame clock
+    // Offline rendering & scheduler clock
+    bool m_inSchedulerStep = false;
     double m_renderTime = 0.0;
     double m_postCompleteTime = 0.0;
     bool m_renderHitComplete = false;

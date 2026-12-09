@@ -16,7 +16,7 @@ struct RenderConfig {
     uint32_t height = 1440;
     uint16_t fps = 60;
     int64_t bitrate = 35'000'000;
-    std::string codec = "libx264";
+    std::string codec = "hevc_videotoolbox";
     std::filesystem::path outputPath;
 };
 
@@ -44,17 +44,23 @@ private:
     OfflineRenderer() = default;
     void createFBO(uint32_t w, uint32_t h);
     void destroyFBO();
+    void setBetterVisualsDisabled(bool disabled);
     void workerLoop(RenderConfig config, std::function<void(RenderResult)> onFinished);
 
     std::atomic<bool> m_active{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<uint64_t> m_framesCaptured{0};
 
-    // Frame handoff synchronization
+    // Double-buffered frame handoff so OpenGL renders frame N+1 while FFmpeg encodes frame N
     std::mutex m_frameMutex;
     std::condition_variable m_frameCV;
-    bool m_frameReady = false;
-    std::vector<uint8_t> m_frameBuffer;
+    bool m_encodeBusy = false;
+    std::vector<uint8_t> m_captureBuffer;
+    std::vector<uint8_t> m_encodeBuffer;
+
+    // Better Visuals temporary pause state
+    bool m_bvWasEnabled = false;
+    bool m_bvToggledByUs = false;
 
     // OpenGL FBO resources (main thread only)
     uint32_t m_width = 0;

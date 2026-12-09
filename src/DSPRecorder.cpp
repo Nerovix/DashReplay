@@ -24,17 +24,23 @@ void DSPRecorder::ensureInit() {
     desc.read = [](FMOD_DSP_STATE*, float* inbuf, float* outbuf, unsigned int length, int, int* outchannels) -> FMOD_RESULT {
         auto& self = DSPRecorder::get();
         int channels = outchannels ? *outchannels : 2;
-        if (outbuf && inbuf) {
-            std::memcpy(outbuf, inbuf, static_cast<size_t>(length) * channels * sizeof(float));
-        }
+        size_t totalFloats = static_cast<size_t>(length) * channels;
         if (!self.m_recording.load(std::memory_order_acquire)) {
+            if (outbuf && inbuf) {
+                std::memcpy(outbuf, inbuf, totalFloats * sizeof(float));
+            }
             return FMOD_OK;
         }
         {
             std::lock_guard lock(self.m_mutex);
             if (inbuf) {
-                self.m_samples.insert(self.m_samples.end(), inbuf, inbuf + static_cast<size_t>(length) * channels);
+                self.m_samples.insert(self.m_samples.end(), inbuf, inbuf + totalFloats);
             }
+        }
+        // Mute live speaker output during offline export so you don't hear stuttering audio,
+        // while still recording 100% full-volume clean PCM into the exported video!
+        if (outbuf) {
+            std::memset(outbuf, 0, totalFloats * sizeof(float));
         }
         if (self.m_masterGroup) {
             self.m_masterGroup->setPaused(true);

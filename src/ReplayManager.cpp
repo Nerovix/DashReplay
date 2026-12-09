@@ -130,6 +130,9 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
         // Temporarily pause live CBF input polling while our replay injects recorded substeps
         setCBFSoftDisabled(true);
 
+        // Match verify/render frame clock to configured render-fps
+        m_renderFps = static_cast<uint16_t>(std::max<int64_t>(30, Mod::get()->getSettingValue<int64_t>("render-fps")));
+
         if (m_mode == ManagerMode::Rendering) {
             RenderConfig cfg;
             cfg.width = static_cast<uint32_t>(Mod::get()->getSettingValue<int64_t>("render-width"));
@@ -195,8 +198,9 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
     }
 
     // Standard live gameplay: start fresh silent recording for this attempt
-    // First, if previous attempt reached >= 8% (and wasn't empty), save it as the latest practice/dry-run test clip!
-    if (m_activeReplay.inputs.size() >= 4 && m_activeReplay.maxPercent >= 8 && !m_activeReplay.isCompleted) {
+    // Only save Normal Mode 0%-start runs >= 8% as Dry-Run test clips (never mid-level Practice checkpoints!)
+    if (!m_activeReplay.isPractice && !pl->m_isTestMode &&
+        m_activeReplay.inputs.size() >= 4 && m_activeReplay.maxPercent >= 8 && !m_activeReplay.isCompleted) {
         m_activeReplay.totalSteps = m_stepIndex;
         m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
         auto pPath = getPracticeReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
@@ -272,7 +276,8 @@ void ReplayManager::onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player
 
 void ReplayManager::onPlayLayerQuit(PlayLayer* pl) {
     if (m_mode == ManagerMode::Recording) {
-        if (m_activeReplay.inputs.size() >= 4 && m_activeReplay.maxPercent >= 8 && !m_activeReplay.isCompleted) {
+        if (!m_activeReplay.isPractice && (!pl || !pl->m_isTestMode) &&
+            m_activeReplay.inputs.size() >= 4 && m_activeReplay.maxPercent >= 8 && !m_activeReplay.isCompleted) {
             m_activeReplay.totalSteps = m_stepIndex;
             m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
             auto pPath = getPracticeReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
@@ -322,9 +327,12 @@ void ReplayManager::onPlayerSubstepAccumulate(PlayerObject* player, float stepDe
 void ReplayManager::onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bool isPlayer1) {
     if (m_mode != ManagerMode::Recording || m_injectingInput) return;
 
+    // PlayerObject::update(stepDelta) uses 60Hz-scaled units (0.25 per 240Hz step),
+    // whereas GJBaseGameLayer::processCommands(dt) uses seconds (1/240 = 0.004167s).
     float subFrac = 0.0f;
-    if (m_currentFullStepDt > 1e-6f && m_stepAccumDt > 0.0f) {
-        subFrac = std::clamp(m_stepAccumDt / m_currentFullStepDt, 0.0f, 0.999f);
+    float fullStep60Hz = m_currentFullStepDt * 60.0f;
+    if (fullStep60Hz > 1e-5f && m_stepAccumDt > 0.0f) {
+        subFrac = std::clamp(m_stepAccumDt / fullStep60Hz, 0.0f, 0.999f);
     }
 
     InputEvent ev;
@@ -402,7 +410,7 @@ bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDel
         if (segFrac > 1e-4f) {
             float subDt = stepDelta * segFrac;
             origUpdate(subDt);
-            bgl->checkCollisions(player, stepDelta, true);
+            bgl->checkCollisions(player, subDt, true);
             player->updateRotation(subDt);
             elapsedFrac = targetFrac;
         }
@@ -417,36 +425,52 @@ bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDel
     return true;
 }
 
-bool ReplayManager::handleGameLayerUpdate(GJBaseGameLayer* bgl, float dt, std::function<void(float)> const& origUpdate) {
-    if (m_mode == ManagerMode::Rendering) {
-        auto* pl = typeinfo_cast<PlayLayer*>(bgl);
-        if (!pl) return false;
+bool ReplayManager::handleSchedulerUpdate(float dt, std::function<void(float)> const& origUpdate) {
+    if (m_inSchedulerStep) return false;
+    if (m_mode != ManagerMode::Rendering && m_mode != ManagerMode::Verifying) {
+        return false;
+    }
 
-        // Advance simulation by exact fixed offline frame delta (1.0 / renderFps)
-        float frameDt = 1.0f / static_cast<float>(std::max<uint16_t>(30, m_renderFps));
+    auto* pl = PlayLayer::get();
+    if (!pl || pl->m_isPaused) {
+        return false;
+    }
+
+    m_inSchedulerStep = true;
+    float frameDt = 1.0f / static_cast<float>(std::max<uint16_t>(30, m_renderFps));
+
+    if (m_mode == ManagerMode::Rendering) {
+        // Advance the ENTIRE Cocos2d scheduler (physics + Robot/Spider animations + particles + shaders)
+        // by the exact same offline frame delta so animations and gameplay stay 100% in sync!
         origUpdate(frameDt);
 
-        m_renderTime += frameDt;
-        OfflineRenderer::get().captureFrame(pl, static_cast<float>(m_renderTime));
+        if (m_mode == ManagerMode::Rendering && PlayLayer::get() == pl) {
+            m_renderTime += frameDt;
+            OfflineRenderer::get().captureFrame(pl, static_cast<float>(m_renderTime));
 
-        if (m_renderHitComplete) {
-            m_postCompleteTime += frameDt;
-            if (m_postCompleteTime >= m_endDelaySeconds) {
-                finishRendering(pl, false);
+            if (m_renderHitComplete) {
+                m_postCompleteTime += frameDt;
+                if (m_postCompleteTime >= m_endDelaySeconds) {
+                    finishRendering(pl, false);
+                }
             }
         }
+        m_inSchedulerStep = false;
         return true;
     }
 
     if (m_mode == ManagerMode::Verifying) {
-        // Fast-forward dry-run: run 4 frames per real frame for quick verification
-        float stepDt = 1.0f / 60.0f;
-        for (int i = 0; i < 4 && m_mode == ManagerMode::Verifying; ++i) {
-            origUpdate(stepDt);
+        // Fast-forward dry-run using the exact same unified scheduler clock as Export Video
+        int stepsPerRealFrame = (m_renderFps >= 120) ? 6 : 4;
+        for (int i = 0; i < stepsPerRealFrame && m_mode == ManagerMode::Verifying; ++i) {
+            if (PlayLayer::get() != pl || pl->m_isPaused) break;
+            origUpdate(frameDt);
         }
+        m_inSchedulerStep = false;
         return true;
     }
 
+    m_inSchedulerStep = false;
     (void)dt;
     return false;
 }
@@ -489,8 +513,9 @@ void ReplayManager::checkOrCorrectAnchor(GJBaseGameLayer* bgl) {
     if (drift > m_maxDriftPx) m_maxDriftPx = drift;
     m_anchorsChecked++;
 
-    // Desync Guard ONLY runs during offline video export of an already-legit completion
-    if (m_mode == ManagerMode::Rendering &&
+    // Desync Guard runs in both Export Video and Dry-Run Verify (when enabled) so Dry-Run accurately
+    // mirrors what Export Video will produce, while still reporting true raw drift & correction counts.
+    if (isReplaying() &&
         Mod::get()->getSettingValue<bool>("desync-guard") &&
         drift > 0.5f) {
         bgl->m_player1->m_position.x = a.p1x;
@@ -523,23 +548,27 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
     m_mode = ManagerMode::Recording;
 
     std::string verdict;
-    if (!died && s.maxDriftPx < 0.5f) {
-        verdict = "<cg>PASS — 100% Deterministic!</c>";
-    } else if (!died && s.maxDriftPx < 3.0f) {
-        verdict = "<cy>PASS (Minor Drift — Desync Guard will handle it)</c>";
+    if (!died && m_desyncCorrections == 0 && s.maxDriftPx < 0.5f) {
+        verdict = "<cg>PASS — 100% Pure Deterministic! (0 corrections)</c>";
+    } else if (!died) {
+        verdict = fmt::format(
+            "<cg>PASS — Export Video Ready!</c>\n<cy>(Desync Guard applied {} micro-corrections)</c>",
+            m_desyncCorrections
+        );
     } else {
-        verdict = "<cr>DRIFT DETECTED — Recommend using DashRec backup</c>";
+        verdict = "<cr>FAILED — Desynced before end! Recommend DashRec backup</c>";
     }
 
     std::string body = fmt::format(
         "{}\n\n"
         "Steps verified: {} / {}\n"
-        "Max position drift: <cy>{:.3f} px</c> ({} anchors)\n"
-        "Random triggers locked: {}\n"
-        "CBF recorded: {}",
+        "Max raw drift: <cy>{:.2f} px</c> ({} anchors)\n"
+        "Desync Guard corrections: {}\n"
+        "Random triggers locked: {} | CBF: {}",
         verdict,
         s.stepsReplayed, s.totalExpectedSteps,
         s.maxDriftPx, s.anchorsChecked,
+        m_desyncCorrections,
         s.randomsReplayed,
         m_activeReplay.wasCBFActive ? "Yes" : "No"
     );

@@ -13,6 +13,7 @@ namespace dashreplay {
 namespace {
 class FlipProjectionDelegate : public cocos2d::CCDirectorDelegate {
 public:
+    virtual ~FlipProjectionDelegate() = default;
     void updateProjection() override {
         kmGLMatrixMode(KM_GL_PROJECTION);
         kmGLLoadIdentity();
@@ -54,6 +55,21 @@ OfflineRenderer& OfflineRenderer::get() {
     return instance;
 }
 
+void OfflineRenderer::setBetterVisualsDisabled(bool disabled) {
+    auto* bv = Loader::get()->getLoadedMod("imes.bettervisuals");
+    if (!bv) return;
+    if (disabled && !m_bvToggledByUs) {
+        m_bvWasEnabled = bv->getSettingValue<bool>("enabled");
+        if (m_bvWasEnabled) {
+            bv->setSettingValue<bool>("enabled", false);
+        }
+        m_bvToggledByUs = true;
+    } else if (!disabled && m_bvToggledByUs) {
+        bv->setSettingValue<bool>("enabled", m_bvWasEnabled);
+        m_bvToggledByUs = false;
+    }
+}
+
 void OfflineRenderer::createFBO(uint32_t w, uint32_t h) {
     m_width = w;
     m_height = h;
@@ -93,10 +109,15 @@ bool OfflineRenderer::start(RenderConfig const& config, std::function<void(Rende
     std::error_code ec;
     std::filesystem::create_directories(config.outputPath.parent_path(), ec);
 
-    m_frameBuffer.assign(static_cast<size_t>(config.width) * config.height * 4, 0);
-    m_frameReady = false;
+    size_t bufSize = static_cast<size_t>(config.width) * config.height * 4;
+    m_captureBuffer.assign(bufSize, 0);
+    m_encodeBuffer.assign(bufSize, 0);
+    m_encodeBusy = false;
     m_framesCaptured.store(0);
     m_stopRequested.store(false);
+
+    // Temporarily disable Better Visuals so its 0.7x viewport scaling never crops our FBO!
+    setBetterVisualsDisabled(true);
 
     createFBO(config.width, config.height);
     DSPRecorder::get().start();
@@ -117,32 +138,55 @@ void OfflineRenderer::captureFrame(PlayLayer* playLayer, float renderTimeSeconds
 
     DSPRecorder::get().tryUnpause(renderTimeSeconds);
 
-    {
-        std::unique_lock lock(m_frameMutex);
-        m_frameCV.wait(lock, [&] { return !m_frameReady || m_stopRequested.load() || !m_active.load(); });
-        if (m_stopRequested.load() || !m_active.load()) return;
+    auto* director = CCDirector::sharedDirector();
+    auto* glView = director->getOpenGLView();
+
+    // Save current CCEGLView screen & scale state so GD internal shaders/clipping nodes
+    // render full-frame into m_width x m_height instead of cropping to the top-left corner!
+    CCSize origScreenSize = glView->m_obScreenSize;
+    CCRect origViewPort = glView->m_obViewPortRect;
+    float origScaleX = glView->m_fScaleX;
+    float origScaleY = glView->m_fScaleY;
+    CCSize designSize = glView->getDesignResolutionSize();
+
+    glView->m_obScreenSize = CCSize(static_cast<float>(m_width), static_cast<float>(m_height));
+    glView->m_obViewPortRect = CCRect(0.f, 0.f, static_cast<float>(m_width), static_cast<float>(m_height));
+    if (designSize.width > 0.f && designSize.height > 0.f) {
+        glView->m_fScaleX = static_cast<float>(m_width) / designSize.width;
+        glView->m_fScaleY = static_cast<float>(m_height) / designSize.height;
     }
 
-    auto* director = CCDirector::sharedDirector();
-    glViewport(0, 0, static_cast<GLsizei>(m_width), static_cast<GLsizei>(m_height));
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &m_oldFBO);
     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+    glViewport(0, 0, static_cast<GLsizei>(m_width), static_cast<GLsizei>(m_height));
+    glClearColor(0.f, 0.f, 0.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
 
     director->setProjection(kCCDirectorProjectionCustom);
     playLayer->visit();
     director->setProjection(kCCDirectorProjection2D);
 
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, static_cast<GLsizei>(m_width), static_cast<GLsizei>(m_height), GL_RGBA, GL_UNSIGNED_BYTE, m_frameBuffer.data());
+    glReadPixels(0, 0, static_cast<GLsizei>(m_width), static_cast<GLsizei>(m_height), GL_RGBA, GL_UNSIGNED_BYTE, m_captureBuffer.data());
 
+    // Restore original window viewport & scale
+    glView->m_obScreenSize = origScreenSize;
+    glView->m_obViewPortRect = origViewPort;
+    glView->m_fScaleX = origScaleX;
+    glView->m_fScaleY = origScaleY;
     glBindFramebuffer(GL_FRAMEBUFFER, m_oldFBO);
     director->setViewport();
 
-    m_framesCaptured.fetch_add(1, std::memory_order_relaxed);
+    // Double-buffered swap: wait only if FFmpeg is still busy with the previous frame,
+    // then swap pointers in O(1) so OpenGL can immediately start rendering the next frame!
     {
-        std::lock_guard lock(m_frameMutex);
-        m_frameReady = true;
+        std::unique_lock lock(m_frameMutex);
+        m_frameCV.wait(lock, [&] { return !m_encodeBusy || m_stopRequested.load() || !m_active.load(); });
+        if (m_stopRequested.load() || !m_active.load()) return;
+        m_captureBuffer.swap(m_encodeBuffer);
+        m_encodeBusy = true;
     }
+    m_framesCaptured.fetch_add(1, std::memory_order_relaxed);
     m_frameCV.notify_one();
 }
 
@@ -155,13 +199,14 @@ void OfflineRenderer::stop() {
 
     destroyFBO();
     DSPRecorder::get().stop();
+    setBetterVisualsDisabled(false);
 
     auto* director = CCDirector::sharedDirector();
     if (director) {
         if (director->m_pProjectionDelegate == m_ourDelegate) {
             director->m_pProjectionDelegate = m_prevDelegate;
         }
-        delete m_ourDelegate;
+        delete static_cast<FlipProjectionDelegate*>(m_ourDelegate);
         m_ourDelegate = nullptr;
         m_prevDelegate = nullptr;
         director->setProjection(kCCDirectorProjection2D);
@@ -181,22 +226,21 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
     rawAudioPath += ".audio.f32";
 
     std::string codecArgs;
-    if (config.codec == "libx264") {
-        codecArgs = fmt::format("-c:v libx264 -preset medium -b:v {} -pix_fmt yuv420p", config.bitrate);
-    } else if (config.codec == "libx265") {
-        codecArgs = fmt::format("-c:v libx265 -preset medium -b:v {} -tag:v hvc1 -pix_fmt yuv420p", config.bitrate);
-    } else if (config.codec == "hevc_videotoolbox") {
-        codecArgs = fmt::format("-c:v hevc_videotoolbox -b:v {} -tag:v hvc1 -pix_fmt yuv420p", config.bitrate);
+    if (config.codec == "hevc_videotoolbox") {
+        codecArgs = fmt::format("-c:v hevc_videotoolbox -b:v {} -spatial_aq 1 -prio_speed false -tag:v hvc1 -pix_fmt yuv420p", config.bitrate);
     } else if (config.codec == "h264_videotoolbox") {
-        codecArgs = fmt::format("-c:v h264_videotoolbox -b:v {} -pix_fmt yuv420p", config.bitrate);
+        codecArgs = fmt::format("-c:v h264_videotoolbox -b:v {} -spatial_aq 1 -prio_speed false -pix_fmt yuv420p", config.bitrate);
+    } else if (config.codec == "libx265") {
+        codecArgs = fmt::format("-c:v libx265 -preset fast -b:v {} -tag:v hvc1 -pix_fmt yuv420p", config.bitrate);
     } else {
-        codecArgs = fmt::format("-c:v libx264 -preset medium -b:v {} -pix_fmt yuv420p", config.bitrate);
+        codecArgs = fmt::format("-c:v libx264 -preset fast -b:v {} -pix_fmt yuv420p", config.bitrate);
     }
 
     std::string cmd = fmt::format(
         "{} -y -hide_banner -loglevel error "
         "-f rawvideo -pix_fmt rgba -s {}x{} -r {} -i pipe:0 "
-        "{} -colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart {}",
+        "-vf scale=out_color_matrix=bt709:out_range=tv "
+        "{} -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv -movflags +faststart {}",
         shellQuote(ffmpegBin),
         config.width,
         config.height,
@@ -207,7 +251,7 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
 
     FILE* pipe = popen(cmd.c_str(), "w");
     if (!pipe) {
-        result.errorMessage = fmt::format("Failed to spawn ffmpeg ({}). Make sure ffmpeg is installed.", ffmpegBin);
+        result.errorMessage = fmt::format("Failed to spawn ffmpeg ({}).", ffmpegBin);
         m_active.store(false);
         m_stopRequested.store(true);
         m_frameCV.notify_all();
@@ -222,11 +266,11 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
     while (true) {
         {
             std::unique_lock lock(m_frameMutex);
-            m_frameCV.wait(lock, [&] { return m_frameReady || m_stopRequested.load(); });
-            if (!m_frameReady && m_stopRequested.load()) break;
+            m_frameCV.wait(lock, [&] { return m_encodeBusy || m_stopRequested.load(); });
+            if (!m_encodeBusy && m_stopRequested.load()) break;
         }
 
-        size_t n = std::fwrite(m_frameBuffer.data(), 1, frameBytes, pipe);
+        size_t n = std::fwrite(m_encodeBuffer.data(), 1, frameBytes, pipe);
         if (n != frameBytes) {
             result.errorMessage = "FFmpeg pipe write interrupted (encoder exited early).";
             break;
@@ -235,11 +279,11 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
 
         {
             std::lock_guard lock(m_frameMutex);
-            m_frameReady = false;
+            m_encodeBusy = false;
         }
         m_frameCV.notify_one();
 
-        if (m_stopRequested.load()) break;
+        if (m_stopRequested.load() && !m_encodeBusy) break;
     }
 
     int closeCode = pclose(pipe);

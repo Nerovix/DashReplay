@@ -6,7 +6,7 @@
     },
     "id": "nerovix.dashreplay",
     "name": "DashReplay",
-    "version": "v1.0.2",
+    "version": "v1.1.0",
     "developer": "Nerovix",
     "description": "Zero-overhead automatic completion replay recorder, determinism verifier, and offline video exporter.",
     "tags": ["utility", "offline", "enhancement"],
@@ -53,9 +53,9 @@
         "render-codec": {
             "type": "string",
             "name": "Video Codec",
-            "description": "FFmpeg video codec. libx264 offers highest quality and universal compatibility.",
-            "default": "libx264",
-            "one-of": ["libx264", "libx265", "h264_videotoolbox", "hevc_videotoolbox"]
+            "description": "FFmpeg video codec. hevc_videotoolbox uses Apple Silicon Media Engine (5x faster); libx264 is CPU software encoding.",
+            "default": "hevc_videotoolbox",
+            "one-of": ["hevc_videotoolbox", "h264_videotoolbox", "libx264", "libx265"]
         },
         "category-reliability": {
             "type": "title",

@@ -4,7 +4,7 @@
 #include "ReplayManager.hpp"
 
 #include <Geode/Geode.hpp>
-#include <Geode/modify/EndLevelLayer.hpp>
+#include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
@@ -74,20 +74,22 @@ private:
         m_mainLayer->addChild(compLabel);
 
         std::string pracLine;
-        if (m_practice) {
+        if (m_completion) {
+            pracLine = "Dry-Run Verify will fast-check your Saved Completion (exact export preview).";
+        } else if (m_practice) {
             pracLine = fmt::format(
-                "Dry-Run Clip: {}% ({:.1f}s, {} clicks) — Ready to test determinism!",
+                "Dry-Run Clip: {}% Normal 0% run ({:.1f}s, {} clicks) — Ready to verify!",
                 m_practice->maxPercent,
                 m_practice->durationSeconds,
                 m_practice->inputs.size()
             );
         } else {
-            pracLine = "Dry-Run Clip: Play >= 8% in Normal or Practice to enable fast verification.";
+            pracLine = "Dry-Run Clip: Play >= 8% in Normal Mode (from 0%) to enable fast verification.";
         }
         auto* pracLabel = CCLabelBMFont::create(pracLine.c_str(), "chatFont.fnt");
         pracLabel->limitLabelWidth(370.f, 0.68f, 0.35f);
         pracLabel->setPosition({size.width / 2.f, 96.f});
-        pracLabel->setColor(m_practice ? ccColor3B{255, 225, 120} : ccColor3B{175, 175, 175});
+        pracLabel->setColor((m_completion || m_practice) ? ccColor3B{255, 225, 120} : ccColor3B{175, 175, 175});
         m_mainLayer->addChild(pracLabel);
 
         // Buttons row
@@ -131,9 +133,9 @@ private:
     }
 
     void onVerify(CCObject*) {
-        std::optional<ReplayData> target = m_practice ? m_practice : m_completion;
+        std::optional<ReplayData> target = m_completion ? m_completion : m_practice;
         if (!target) {
-            FLAlertLayer::create("DashReplay", "Play at least 8% in Normal or Practice mode first so DashReplay has a test segment to verify.", "OK")->show();
+            FLAlertLayer::create("DashReplay", "Play at least 8% in Normal Mode (from 0%) first so DashReplay has a segment to verify.", "OK")->show();
             return;
         }
         if (m_level->m_levelString.empty()) {
@@ -160,6 +162,18 @@ private:
 // Physics, Input, CBF Sub-Step, and Offline Render Hooks
 // ============================================================================
 
+class $modify(DRScheduler, cocos2d::CCScheduler) {
+    void update(float dt) {
+        auto& mgr = ReplayManager::get();
+        bool handled = mgr.handleSchedulerUpdate(dt, [this](float customDt) {
+            CCScheduler::update(customDt);
+        });
+        if (!handled) {
+            CCScheduler::update(dt);
+        }
+    }
+};
+
 class $modify(DRBaseGameLayer, GJBaseGameLayer) {
     static void onModify(auto& self) {
         // Run handleButton AFTER CBF so we capture CBF-injected clicks with their exact substep offset
@@ -181,16 +195,6 @@ class $modify(DRBaseGameLayer, GJBaseGameLayer) {
             mgr.onLiveButton(this, down, button, isPlayer1);
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
-    }
-
-    void update(float dt) {
-        auto& mgr = ReplayManager::get();
-        bool handled = mgr.handleGameLayerUpdate(this, dt, [this](float customDt) {
-            GJBaseGameLayer::update(customDt);
-        });
-        if (!handled) {
-            GJBaseGameLayer::update(dt);
-        }
     }
 };
 
@@ -250,7 +254,7 @@ class $modify(DRRandTrigger, RandTriggerGameObject) {
 };
 
 // ============================================================================
-// UI Integration: LevelInfoLayer (Risk Badge + Popup) & EndLevelLayer (Export)
+// UI Integration: LevelInfoLayer (Risk Badge + Popup)
 // ============================================================================
 
 class $modify(DRLevelInfoLayer, LevelInfoLayer) {
@@ -293,40 +297,5 @@ class $modify(DRLevelInfoLayer, LevelInfoLayer) {
                 popup->show();
             }
         }
-    }
-};
-
-class $modify(DREndLevelLayer, EndLevelLayer) {
-    void customSetup() {
-        EndLevelLayer::customSetup();
-
-        auto* pl = PlayLayer::get();
-        if (!pl || !pl->m_level) return;
-
-        // Only show one-click Export button if we have a saved completion (and aren't currently rendering/verifying)
-        if (ReplayManager::get().isReplaying()) return;
-
-        auto compPath = getCompletionReplayPath(pl->m_level->m_levelID.value(), pl->m_level->m_levelName);
-        if (!std::filesystem::exists(compPath)) return;
-
-        if (auto* menu = m_mainLayer->getChildByID("button-menu")) {
-            auto* spr = ButtonSprite::create("Export MP4", "goldFont.fnt", "GJ_button_01.png", 0.65f);
-            auto* btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(DREndLevelLayer::onExportCompletion));
-            btn->setID("dashreplay-export-btn"_spr);
-            btn->setPosition({0.f, -128.f});
-            menu->addChild(btn);
-        }
-    }
-
-    void onExportCompletion(CCObject*) {
-        auto* pl = PlayLayer::get();
-        if (!pl || !pl->m_level) return;
-        auto compPath = getCompletionReplayPath(pl->m_level->m_levelID.value(), pl->m_level->m_levelName);
-        auto replay = loadReplayFromFile(compPath);
-        if (!replay) {
-            FLAlertLayer::create("DashReplay", "Could not load saved completion replay.", "OK")->show();
-            return;
-        }
-        ReplayManager::get().requestRenderForLevel(pl->m_level, std::move(*replay));
     }
 };
