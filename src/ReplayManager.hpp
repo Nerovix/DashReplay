@@ -12,6 +12,8 @@ enum class ManagerMode {
     Recording,  // Silent passive recording during normal/practice gameplay
     Verifying,  // Fast dry-run verification (measures max drift without encoding video)
     Rendering   // Offline frame-by-frame video export with optional Desync Guard
+    // Pending alert to display cleanly after scene transitions finish
+    std::optional<std::pair<std::string, std::string>> m_pendingAlert;
 };
 
 struct VerifySummary {
@@ -22,6 +24,8 @@ struct VerifySummary {
     uint32_t randomsReplayed = 0;
     uint32_t stepsReplayed = 0;
     uint32_t totalExpectedSteps = 0;
+    // Pending alert to display cleanly after scene transitions finish
+    std::optional<std::pair<std::string, std::string>> m_pendingAlert;
 };
 
 class ReplayManager {
@@ -33,10 +37,14 @@ public:
     bool isInjectingInput() const { return m_injectingInput; }
     bool isSplittingSubstep() const { return m_splittingSubstep; }
 
-    // Queue an export or dry-run verify before entering PlayLayer (or immediately inside PlayLayer)
-    void requestRenderForLevel(GJGameLevel* level, ReplayData replay);
-    void requestVerifyForLevel(GJGameLevel* level, ReplayData replay);
+    // Queue an export or dry-run verify before entering PlayLayer (via LevelInfoLayer::onPlay when available)
+    void requestRenderForLevel(GJGameLevel* level, ReplayData replay, LevelInfoLayer* levelInfo = nullptr);
+    void requestVerifyForLevel(GJGameLevel* level, ReplayData replay, LevelInfoLayer* levelInfo = nullptr);
     void cancelActiveTask(PlayLayer* pl = nullptr);
+
+    // Safe scene-transition-aware alert presentation
+    void presentAlert(std::string title, std::string body);
+    void showPendingAlertIfReady();
 
     // Lifecycle hooks called from Hooks.cpp
     void onPlayLayerReset(PlayLayer* pl);
@@ -106,6 +114,8 @@ private:
     float m_endDelaySeconds = 2.5f;
     uint16_t m_renderFps = 60;
     std::string m_renderLevelName;
+    // Pending alert to display cleanly after scene transitions finish
+    std::optional<std::pair<std::string, std::string>> m_pendingAlert;
 };
 
 } // namespace dashreplay

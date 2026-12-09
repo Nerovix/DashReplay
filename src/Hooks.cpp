@@ -20,9 +20,9 @@ namespace {
 
 class DashReplayPopup : public geode::Popup {
 public:
-    static DashReplayPopup* create(GJGameLevel* level) {
+    static DashReplayPopup* create(LevelInfoLayer* levelInfo, GJGameLevel* level) {
         auto* ret = new DashReplayPopup();
-        if (ret && ret->initWithLevel(level)) {
+        if (ret && ret->initWithLevel(levelInfo, level)) {
             ret->autorelease();
             return ret;
         }
@@ -31,12 +31,14 @@ public:
     }
 
 private:
+    Ref<LevelInfoLayer> m_levelInfo;
     Ref<GJGameLevel> m_level;
     std::optional<ReplayData> m_completion;
     std::optional<ReplayData> m_practice;
 
-    bool initWithLevel(GJGameLevel* level) {
+    bool initWithLevel(LevelInfoLayer* levelInfo, GJGameLevel* level) {
         if (!Popup::init(410.f, 275.f)) return false;
+        m_levelInfo = levelInfo;
         m_level = level;
         this->setTitle("DashReplay");
 
@@ -128,8 +130,9 @@ private:
         }
         auto replay = *m_completion;
         Ref<GJGameLevel> lvl = m_level;
+        Ref<LevelInfoLayer> info = m_levelInfo;
         this->onClose(nullptr);
-        ReplayManager::get().requestRenderForLevel(lvl, std::move(replay));
+        ReplayManager::get().requestRenderForLevel(lvl, std::move(replay), info);
     }
 
     void onVerify(CCObject*) {
@@ -144,8 +147,9 @@ private:
         }
         auto replay = *target;
         Ref<GJGameLevel> lvl = m_level;
+        Ref<LevelInfoLayer> info = m_levelInfo;
         this->onClose(nullptr);
-        ReplayManager::get().requestVerifyForLevel(lvl, std::move(replay));
+        ReplayManager::get().requestVerifyForLevel(lvl, std::move(replay), info);
     }
 
     void onOpenFolder(CCObject*) {
@@ -224,7 +228,12 @@ class $modify(DRPlayLayer, PlayLayer) {
     }
 
     void levelComplete() {
+        bool wasVerifying = (ReplayManager::get().mode() == ManagerMode::Verifying);
         ReplayManager::get().onPlayLayerComplete(this);
+        if (wasVerifying) {
+            // Do not trigger real completion popup/rewards during Dry-Run Verify
+            return;
+        }
         PlayLayer::levelComplete();
     }
 
@@ -291,9 +300,14 @@ class $modify(DRLevelInfoLayer, LevelInfoLayer) {
         return true;
     }
 
+    void onEnterTransitionDidFinish() {
+        LevelInfoLayer::onEnterTransitionDidFinish();
+        ReplayManager::get().showPendingAlertIfReady();
+    }
+
     void onDashReplay(CCObject*) {
         if (m_level) {
-            if (auto* popup = DashReplayPopup::create(m_level)) {
+            if (auto* popup = DashReplayPopup::create(this, m_level)) {
                 popup->show();
             }
         }

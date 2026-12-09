@@ -62,32 +62,65 @@ void ReplayManager::setCBFSoftDisabled(bool disabled) {
     }
 }
 
-void ReplayManager::requestRenderForLevel(GJGameLevel* level, ReplayData replay) {
+void ReplayManager::requestRenderForLevel(GJGameLevel* level, ReplayData replay, LevelInfoLayer* levelInfo) {
     if (!level) return;
     m_pendingReplay = std::move(replay);
     m_pendingMode = ManagerMode::Rendering;
     m_hasPendingTask = true;
+    m_pendingAlert.reset();
 
     if (auto* pl = PlayLayer::get()) {
         pl->resetLevelFromStart();
+    } else if (levelInfo) {
+        levelInfo->onPlay(nullptr);
     } else {
         auto* scene = PlayLayer::scene(level, false);
         CCDirector::sharedDirector()->replaceScene(CCTransitionFade::create(0.3f, scene));
     }
 }
 
-void ReplayManager::requestVerifyForLevel(GJGameLevel* level, ReplayData replay) {
+void ReplayManager::requestVerifyForLevel(GJGameLevel* level, ReplayData replay, LevelInfoLayer* levelInfo) {
     if (!level) return;
     m_pendingReplay = std::move(replay);
     m_pendingMode = ManagerMode::Verifying;
     m_hasPendingTask = true;
+    m_pendingAlert.reset();
 
     if (auto* pl = PlayLayer::get()) {
         pl->resetLevelFromStart();
+    } else if (levelInfo) {
+        levelInfo->onPlay(nullptr);
     } else {
         auto* scene = PlayLayer::scene(level, false);
         CCDirector::sharedDirector()->replaceScene(CCTransitionFade::create(0.3f, scene));
     }
+}
+
+void ReplayManager::presentAlert(std::string title, std::string body) {
+    auto* dir = CCDirector::sharedDirector();
+    auto* running = dir ? dir->getRunningScene() : nullptr;
+    bool inTransition = running && (typeinfo_cast<CCTransitionScene*>(running) != nullptr);
+    bool inPlayLayer = (PlayLayer::get() != nullptr);
+
+    if (inTransition || inPlayLayer) {
+        m_pendingAlert = std::make_pair(std::move(title), std::move(body));
+        return;
+    }
+
+    m_pendingAlert.reset();
+    FLAlertLayer::create(title.c_str(), body, "OK")->show();
+}
+
+void ReplayManager::showPendingAlertIfReady() {
+    if (!m_pendingAlert) return;
+    auto* dir = CCDirector::sharedDirector();
+    auto* running = dir ? dir->getRunningScene() : nullptr;
+    if (!running || typeinfo_cast<CCTransitionScene*>(running) != nullptr || PlayLayer::get() != nullptr) {
+        return;
+    }
+    auto alert = std::move(*m_pendingAlert);
+    m_pendingAlert.reset();
+    FLAlertLayer::create(alert.first.c_str(), alert.second, "OK")->show();
 }
 
 void ReplayManager::cancelActiveTask(PlayLayer* pl) {
@@ -176,7 +209,7 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
                 } else {
                     body = fmt::format("<cr>Export failed:</c>\n{}", res.errorMessage);
                 }
-                FLAlertLayer::create("DashReplay Export", body, "OK")->show();
+                presentAlert("DashReplay Export", std::move(body));
             });
 
             if (!started) {
@@ -573,12 +606,14 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
         m_activeReplay.wasCBFActive ? "Yes" : "No"
     );
 
+    // Queue alert BEFORE pl->onQuit() so it appears cleanly once LevelInfoLayer finishes fading in
+    m_pendingAlert = std::make_pair(std::string("DashReplay Dry-Run Verification"), std::move(body));
+
     if (pl) {
         pl->onQuit();
+    } else {
+        showPendingAlertIfReady();
     }
-    geode::queueInMainThread([body]() {
-        FLAlertLayer::create("DashReplay Dry-Run Verification", body, "OK")->show();
-    });
 }
 
 void ReplayManager::finishRendering(PlayLayer* pl, bool diedEarly) {
