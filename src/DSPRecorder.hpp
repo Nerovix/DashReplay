@@ -19,6 +19,7 @@ public:
     void stop();
 
     // Main-thread-only lock-step audio sync: never calls FMOD API from inside the DSP mixer thread!
+    void ensurePaused();
     void syncToRenderTime(float renderTimeSeconds);
     std::vector<float> takeData();
 

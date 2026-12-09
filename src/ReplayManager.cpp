@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <random>
 
@@ -166,6 +167,8 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
         m_renderTime = 0.0;
         m_postCompleteTime = 0.0;
         m_renderHitComplete = false;
+        m_wasPausedInReplay = false;
+        std::memset(m_heldButtons, 0, sizeof(m_heldButtons));
 
         // Lock RNG seed to exact recorded value
         GameToolbox::fast_srand(m_activeReplay.rngSeed);
@@ -348,9 +351,11 @@ void ReplayManager::onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt) {
             recordPhysicsAnchor(bgl);
         }
     } else if (isReplaying()) {
-        // Inject any zero-substep inputs scheduled at the start of this step
-        injectStepInputsAtBoundary(bgl, m_stepIndex, 0.001f);
+        // CRITICAL ORDER: Check/correct start-of-step anchor STRICTLY BEFORE injecting inputs!
+        // Otherwise an input-step anchor (recorded before handleButton with pre-jump yVel=0)
+        // would overwrite a freshly triggered Robot/Cube jump velocity back to 0!
         checkOrCorrectAnchor(bgl);
+        injectStepInputsAtBoundary(bgl, m_stepIndex, 0.001f);
 
         if (m_mode == ManagerMode::Verifying && m_stepIndex >= m_activeReplay.totalSteps && m_activeReplay.totalSteps > 0) {
             if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
@@ -385,9 +390,10 @@ void ReplayManager::onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bo
     ev.down = down ? 1 : 0;
     ev.isPlayer1 = isPlayer1 ? 1 : 0;
     m_activeReplay.inputs.push_back(ev);
-
-    // Also store a physics anchor right at every input for maximum precision
-    recordPhysicsAnchor(bgl);
+    // Note: Do NOT record mid-input anchors here — periodic start-of-step anchors in
+    // onPhysicsStepBegin stay cleanly aligned with step boundaries and never store pre-jump yVel=0
+    // on top of jump ticks.
+    (void)bgl;
 }
 
 int ReplayManager::onRandomTrigger(RandTriggerGameObject* trigger, int originalResult) {
@@ -408,6 +414,33 @@ int ReplayManager::onRandomTrigger(RandTriggerGameObject* trigger, int originalR
     return originalResult;
 }
 
+void ReplayManager::injectButtonTracked(GJBaseGameLayer* bgl, bool down, int button, bool isPlayer1) {
+    int pIdx = isPlayer1 ? 0 : 1;
+    if (button >= 0 && button < 4) {
+        m_heldButtons[pIdx][button] = down;
+    }
+    m_injectingInput = true;
+    bgl->handleButton(down, button, isPlayer1);
+    m_injectingInput = false;
+}
+
+void ReplayManager::restoreHeldButtonsAfterResume(GJBaseGameLayer* bgl) {
+    if (!bgl) return;
+    // PlayLayer::pauseGame() calls releaseAllButtons() on both P1 and P2; re-assert any
+    // button still supposed to be held by the replay so resuming mid-hold (especially in Dual)
+    // never drops jumps or causes Desync Guard teleports!
+    for (int pIdx = 0; pIdx < 2; ++pIdx) {
+        bool isP1 = (pIdx == 0);
+        for (int btn = 1; btn < 4; ++btn) {
+            if (m_heldButtons[pIdx][btn]) {
+                m_injectingInput = true;
+                bgl->handleButton(true, btn, isP1);
+                m_injectingInput = false;
+            }
+        }
+    }
+}
+
 void ReplayManager::injectStepInputsAtBoundary(GJBaseGameLayer* bgl, uint32_t step, float maxSubFrac) {
     while (m_inputCursor < m_activeReplay.inputs.size()) {
         auto const& ev = m_activeReplay.inputs[m_inputCursor];
@@ -415,9 +448,7 @@ void ReplayManager::injectStepInputsAtBoundary(GJBaseGameLayer* bgl, uint32_t st
         if (ev.step == step && ev.subFrac > maxSubFrac) break;
 
         m_inputCursor++;
-        m_injectingInput = true;
-        bgl->handleButton(ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
-        m_injectingInput = false;
+        injectButtonTracked(bgl, ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
     }
 }
 
@@ -437,9 +468,7 @@ bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDel
         } else {
             // Catch up any overdue input immediately
             m_inputCursor++;
-            m_injectingInput = true;
-            bgl->handleButton(ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
-            m_injectingInput = false;
+            injectButtonTracked(bgl, ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
         }
     }
 
@@ -457,9 +486,7 @@ bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDel
             player->updateRotation(subDt);
             elapsedFrac = targetFrac;
         }
-        m_injectingInput = true;
-        bgl->handleButton(ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
-        m_injectingInput = false;
+        injectButtonTracked(bgl, ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
     }
 
     float remFrac = std::max(1e-4f, 1.0f - elapsedFrac);
@@ -475,8 +502,19 @@ bool ReplayManager::handleSchedulerUpdate(float dt, std::function<void(float)> c
     }
 
     auto* pl = PlayLayer::get();
-    if (!pl || pl->m_isPaused) {
+    if (!pl) {
         return false;
+    }
+    if (pl->m_isPaused) {
+        m_wasPausedInReplay = true;
+        return false;
+    }
+    if (m_wasPausedInReplay) {
+        m_wasPausedInReplay = false;
+        if (m_mode == ManagerMode::Rendering) {
+            DSPRecorder::get().ensurePaused();
+        }
+        restoreHeldButtonsAfterResume(pl);
     }
 
     m_inSchedulerStep = true;
@@ -553,24 +591,35 @@ void ReplayManager::checkOrCorrectAnchor(GJBaseGameLayer* bgl) {
     float dx = bgl->m_player1->m_position.x - a.p1x;
     float dy = bgl->m_player1->m_position.y - a.p1y;
     float drift = std::hypot(dx, dy);
+    float p2Drift = 0.0f;
+    if (a.isDual && bgl->m_player2) {
+        p2Drift = std::hypot(bgl->m_player2->m_position.x - a.p2x, bgl->m_player2->m_position.y - a.p2y);
+        if (p2Drift > drift) drift = p2Drift;
+    }
     if (drift > m_maxDriftPx) m_maxDriftPx = drift;
     m_anchorsChecked++;
 
-    // Desync Guard runs in both Export Video and Dry-Run Verify (when enabled) so Dry-Run accurately
-    // mirrors what Export Video will produce, while still reporting true raw drift & correction counts.
+    // Desync Guard only intervenes on genuine divergence (> 6.0 px), never on harmless sub-pixel
+    // jitter, so Robot/Cube trails stay 100% smooth without micro-snap sawtooths!
     if (isReplaying() &&
         Mod::get()->getSettingValue<bool>("desync-guard") &&
-        drift > 0.5f) {
-        bgl->m_player1->m_position.x = a.p1x;
-        bgl->m_player1->m_position.y = a.p1y;
-        bgl->m_player1->setPosition({a.p1x, a.p1y});
-        bgl->m_player1->m_yVelocity = a.p1yVel;
-        bgl->m_player1->setRotation(a.p1rot);
-        if (a.isDual && bgl->m_player2) {
+        drift > 6.0f) {
+        if (std::hypot(dx, dy) > 6.0f) {
+            bgl->m_player1->m_position.x = a.p1x;
+            bgl->m_player1->m_position.y = a.p1y;
+            bgl->m_player1->setPosition({a.p1x, a.p1y});
+            if (!(bgl->m_player1->m_wasRobotJump && bgl->m_player1->m_yVelocity > 1.0 && std::abs(a.p1yVel) < 0.01f)) {
+                bgl->m_player1->m_yVelocity = a.p1yVel;
+            }
+            bgl->m_player1->setRotation(a.p1rot);
+        }
+        if (a.isDual && bgl->m_player2 && p2Drift > 6.0f) {
             bgl->m_player2->m_position.x = a.p2x;
             bgl->m_player2->m_position.y = a.p2y;
             bgl->m_player2->setPosition({a.p2x, a.p2y});
-            bgl->m_player2->m_yVelocity = a.p2yVel;
+            if (!(bgl->m_player2->m_wasRobotJump && bgl->m_player2->m_yVelocity > 1.0 && std::abs(a.p2yVel) < 0.01f)) {
+                bgl->m_player2->m_yVelocity = a.p2yVel;
+            }
             bgl->m_player2->setRotation(a.p2rot);
         }
         m_desyncCorrections++;

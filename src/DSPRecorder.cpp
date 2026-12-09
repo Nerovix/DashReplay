@@ -104,6 +104,11 @@ void DSPRecorder::stop() {
     }
 }
 
+void DSPRecorder::ensurePaused() {
+    if (!m_recording.load(std::memory_order_acquire) || !m_masterGroup) return;
+    m_masterGroup->setPaused(true);
+}
+
 void DSPRecorder::syncToRenderTime(float renderTimeSeconds) {
     if (!m_recording.load(std::memory_order_acquire) || !m_masterGroup) return;
     auto* engine = FMODAudioEngine::get();

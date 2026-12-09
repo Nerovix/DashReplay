@@ -72,6 +72,8 @@ private:
     void setCBFSoftDisabled(bool disabled);
     void recordPhysicsAnchor(GJBaseGameLayer* bgl);
     void checkOrCorrectAnchor(GJBaseGameLayer* bgl);
+    void injectButtonTracked(GJBaseGameLayer* bgl, bool down, int button, bool isPlayer1);
+    void restoreHeldButtonsAfterResume(GJBaseGameLayer* bgl);
     void injectStepInputsAtBoundary(GJBaseGameLayer* bgl, uint32_t step, float maxSubFrac);
     void finishVerification(PlayLayer* pl, bool died);
     void finishRendering(PlayLayer* pl, bool diedEarly);
@@ -105,6 +107,8 @@ private:
 
     // Offline rendering & scheduler clock
     bool m_inSchedulerStep = false;
+    bool m_wasPausedInReplay = false;
+    bool m_heldButtons[2][4] = {};
     double m_renderTime = 0.0;
     double m_postCompleteTime = 0.0;
     bool m_renderHitComplete = false;
