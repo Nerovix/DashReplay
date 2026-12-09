@@ -1,8 +1,9 @@
 #include "OfflineRenderer.hpp"
 #include "DSPRecorder.hpp"
 
-#include <ffmpeg-api/events.hpp>
 #include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <thread>
 
 using namespace geode::prelude;
@@ -23,6 +24,29 @@ public:
         kmGLLoadIdentity();
     }
 };
+
+std::string findFFmpegBinary() {
+    for (const char* candidate : {
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg"
+    }) {
+        if (std::filesystem::exists(candidate)) {
+            return candidate;
+        }
+    }
+    return "ffmpeg";
+}
+
+std::string shellQuote(std::string const& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out += "'";
+    return out;
+}
 } // namespace
 
 OfflineRenderer& OfflineRenderer::get() {
@@ -93,7 +117,6 @@ void OfflineRenderer::captureFrame(PlayLayer* playLayer, float renderTimeSeconds
 
     DSPRecorder::get().tryUnpause(renderTimeSeconds);
 
-    // Wait until FFmpeg thread finishes encoding the previous frame
     {
         std::unique_lock lock(m_frameMutex);
         m_frameCV.wait(lock, [&] { return !m_frameReady || m_stopRequested.load() || !m_active.load(); });
@@ -151,40 +174,40 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
     RenderResult result;
     result.outputPath = config.outputPath;
 
-    ffmpeg::events::Recorder recorder;
-    if (!recorder.isValid()) {
-        result.errorMessage = "eclipse.ffmpeg-api is not loaded or initialized.";
-        m_active.store(false);
-        m_stopRequested.store(true);
-        m_frameCV.notify_all();
-        if (onFinished) {
-            geode::queueInMainThread([cb = std::move(onFinished), result]() { cb(result); });
-        }
-        return;
+    std::string ffmpegBin = findFFmpegBinary();
+    auto rawVideoPath = config.outputPath;
+    rawVideoPath += ".video_only.mp4";
+    auto rawAudioPath = config.outputPath;
+    rawAudioPath += ".audio.f32";
+
+    std::string codecArgs;
+    if (config.codec == "libx264") {
+        codecArgs = fmt::format("-c:v libx264 -preset medium -b:v {} -pix_fmt yuv420p", config.bitrate);
+    } else if (config.codec == "libx265") {
+        codecArgs = fmt::format("-c:v libx265 -preset medium -b:v {} -tag:v hvc1 -pix_fmt yuv420p", config.bitrate);
+    } else if (config.codec == "hevc_videotoolbox") {
+        codecArgs = fmt::format("-c:v hevc_videotoolbox -b:v {} -tag:v hvc1 -pix_fmt yuv420p", config.bitrate);
+    } else if (config.codec == "h264_videotoolbox") {
+        codecArgs = fmt::format("-c:v h264_videotoolbox -b:v {} -pix_fmt yuv420p", config.bitrate);
+    } else {
+        codecArgs = fmt::format("-c:v libx264 -preset medium -b:v {} -pix_fmt yuv420p", config.bitrate);
     }
 
-    ffmpeg::RenderSettings rs;
-    rs.m_width = config.width;
-    rs.m_height = config.height;
-    rs.m_fps = config.fps;
-    rs.m_bitrate = config.bitrate;
-    rs.m_codec = config.codec;
-    rs.m_pixelFormat = ffmpeg::PixelFormat::RGBA;
-    rs.m_doVerticalFlip = false; // Already flipped via FlipProjectionDelegate
-    rs.m_outputFile = config.outputPath;
+    std::string cmd = fmt::format(
+        "{} -y -hide_banner -loglevel error "
+        "-f rawvideo -pix_fmt rgba -s {}x{} -r {} -i pipe:0 "
+        "{} -colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart {}",
+        shellQuote(ffmpegBin),
+        config.width,
+        config.height,
+        config.fps,
+        codecArgs,
+        shellQuote(rawVideoPath.string())
+    );
 
-    auto initRes = recorder.init(rs);
-    if (initRes.isErr()) {
-        // Fallback to libx264 if requested hardware codec failed
-        if (rs.m_codec != "libx264") {
-            log::warn("Codec {} failed ({}), falling back to libx264", rs.m_codec, initRes.unwrapErr());
-            rs.m_codec = "libx264";
-            initRes = recorder.init(rs);
-        }
-    }
-
-    if (initRes.isErr()) {
-        result.errorMessage = fmt::format("FFmpeg init failed: {}", initRes.unwrapErr());
+    FILE* pipe = popen(cmd.c_str(), "w");
+    if (!pipe) {
+        result.errorMessage = fmt::format("Failed to spawn ffmpeg ({}). Make sure ffmpeg is installed.", ffmpegBin);
         m_active.store(false);
         m_stopRequested.store(true);
         m_frameCV.notify_all();
@@ -195,6 +218,7 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
     }
 
     uint64_t written = 0;
+    const size_t frameBytes = static_cast<size_t>(config.width) * config.height * 4;
     while (true) {
         {
             std::unique_lock lock(m_frameMutex);
@@ -202,9 +226,9 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
             if (!m_frameReady && m_stopRequested.load()) break;
         }
 
-        auto wr = recorder.writeFrame(m_frameBuffer);
-        if (wr.isErr()) {
-            result.errorMessage = fmt::format("FFmpeg writeFrame error: {}", wr.unwrapErr());
+        size_t n = std::fwrite(m_frameBuffer.data(), 1, frameBytes, pipe);
+        if (n != frameBytes) {
+            result.errorMessage = "FFmpeg pipe write interrupted (encoder exited early).";
             break;
         }
         written++;
@@ -218,24 +242,56 @@ void OfflineRenderer::workerLoop(RenderConfig config, std::function<void(RenderR
         if (m_stopRequested.load()) break;
     }
 
-    recorder.stop();
+    int closeCode = pclose(pipe);
+    if (closeCode != 0 && result.errorMessage.empty()) {
+        result.errorMessage = fmt::format("FFmpeg video encoding exited with code {}.", closeCode);
+    }
+
     DSPRecorder::get().stop();
     auto audioSamples = DSPRecorder::get().takeData();
 
+    int sampleRate = 48000;
+    int channels = 2;
+    if (auto* engine = FMODAudioEngine::get(); engine && engine->m_system) {
+        engine->m_system->getSoftwareFormat(&sampleRate, nullptr, &channels);
+    }
+
+    std::error_code ec;
     if (result.errorMessage.empty() && written > 0) {
         if (!audioSamples.empty()) {
-            auto tempMux = config.outputPath;
-            tempMux += ".muxed.mp4";
-            auto mixRes = ffmpeg::events::AudioMixer::mixVideoRaw(config.outputPath, audioSamples, tempMux);
-            if (mixRes.isOk()) {
-                std::error_code ec;
-                std::filesystem::remove(config.outputPath, ec);
-                std::filesystem::rename(tempMux, config.outputPath, ec);
-            } else {
-                log::warn("Audio mix failed ({}), keeping silent video", mixRes.unwrapErr());
+            {
+                std::ofstream aout(rawAudioPath, std::ios::binary | std::ios::trunc);
+                aout.write(reinterpret_cast<char const*>(audioSamples.data()), audioSamples.size() * sizeof(float));
             }
+            std::string muxCmd = fmt::format(
+                "{} -y -hide_banner -loglevel error "
+                "-i {} -f f32le -ar {} -ac {} -i {} "
+                "-c:v copy -c:a aac -b:a 256k -shortest -movflags +faststart {}",
+                shellQuote(ffmpegBin),
+                shellQuote(rawVideoPath.string()),
+                sampleRate,
+                channels,
+                shellQuote(rawAudioPath.string()),
+                shellQuote(config.outputPath.string())
+            );
+            int muxCode = std::system(muxCmd.c_str());
+            std::filesystem::remove(rawAudioPath, ec);
+            if (muxCode == 0 && std::filesystem::exists(config.outputPath)) {
+                std::filesystem::remove(rawVideoPath, ec);
+            } else {
+                log::warn("Audio mux returned {}, keeping video-only file", muxCode);
+                std::filesystem::rename(rawVideoPath, config.outputPath, ec);
+            }
+        } else {
+            std::filesystem::rename(rawVideoPath, config.outputPath, ec);
         }
-        result.success = true;
+        result.success = std::filesystem::exists(config.outputPath);
+        if (!result.success && result.errorMessage.empty()) {
+            result.errorMessage = "Output video file was not created.";
+        }
+    } else {
+        std::filesystem::remove(rawVideoPath, ec);
+        std::filesystem::remove(rawAudioPath, ec);
     }
 
     auto endTime = std::chrono::steady_clock::now();
