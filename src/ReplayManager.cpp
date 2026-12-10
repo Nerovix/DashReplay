@@ -1,10 +1,13 @@
 #include "ReplayManager.hpp"
 #include "DSPRecorder.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <limits>
 #include <random>
 
 using namespace geode::prelude;
@@ -86,6 +89,8 @@ void ReplayManager::requestRenderForLevel(GJGameLevel* level, ReplayData replay,
     m_pendingReplay = std::move(replay);
     m_pendingMode = ManagerMode::Rendering;
     m_hasPendingTask = true;
+    m_warmupRetries = 0;
+    m_restoreAttemptState = true;
     m_pendingAlert.reset();
 
     if (auto* pl = PlayLayer::get()) {
@@ -103,6 +108,8 @@ void ReplayManager::requestVerifyForLevel(GJGameLevel* level, ReplayData replay,
     m_pendingReplay = std::move(replay);
     m_pendingMode = ManagerMode::Verifying;
     m_hasPendingTask = true;
+    m_warmupRetries = 0;
+    m_restoreAttemptState = true;
     m_pendingAlert.reset();
 
     if (auto* pl = PlayLayer::get()) {
@@ -174,12 +181,31 @@ void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
     if (m_hasPendingTask && !matchesPendingLevel(pl->m_level)) {
         // Discard stale pending task from a different level
         m_hasPendingTask = false;
+    }
+    m_randActivations.clear();
+
+    if (m_hasPendingTask) {
+        // Replay: reuse the exact recorded attempt seed so per-trigger RNG matches 1:1
+        m_attemptSeed = m_pendingReplay.rngSeed;
+        m_perTriggerRng = (m_pendingReplay.flags & kReplayFlagPerTriggerRng) != 0;
+        if (m_restoreAttemptState && m_warmupRetries == 0) {
+            restoreAttemptStateBeforeReset(pl);
+        }
+        // Pause FMOD master group & attach DSP BEFORE PlayLayer::resetLevel() calls startMusic(),
+        // so audio sample 0 aligns strictly with video frame 0 (zero head-start desync!).
+        if (m_pendingMode == ManagerMode::Rendering) {
+            DSPRecorder::get().prepareAndPauseBeforeMusic();
+        }
         return;
     }
-    // Pause FMOD master group & attach DSP BEFORE PlayLayer::resetLevel() calls startMusic(),
-    // so audio sample 0 aligns strictly with video frame 0 (zero head-start desync!).
-    if (m_hasPendingTask && m_pendingMode == ManagerMode::Rendering) {
-        DSPRecorder::get().prepareAndPauseBeforeMusic();
+
+    if (m_mode == ManagerMode::Recording) {
+        // Live play: fresh random seed for the upcoming attempt (also drives per-trigger RNG)
+        std::random_device rd;
+        uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        if (seed == 0) seed = 0x9E3779B97F4A7C15ULL;
+        m_attemptSeed = seed;
+        m_perTriggerRng = true;
     }
 }
 
@@ -207,10 +233,35 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
             m_postCompleteTime = 0.0;
             m_renderHitComplete = false;
             m_wasPausedInReplay = false;
+            m_cbfMidStep = false;
+            m_cbfP1Split = false;
+            m_cbfP2Split = false;
+            m_cbfP2Handled = false;
             std::memset(m_heldButtons, 0, sizeof(m_heldButtons));
 
+            // Make sure level state (Attempts counter / persistent items) matches the recorded attempt
+            if (m_restoreAttemptState && m_warmupRetries == 0) {
+                verifyAttemptStateAfterReset(pl);
+            } else {
+                m_restoreLog = fmt::format("warm-up #{} (natural attempt {})", m_warmupRetries, pl->m_attempts);
+            }
+
             // Lock RNG seed to exact recorded value
-            GameToolbox::fast_srand(m_activeReplay.rngSeed);
+            if (m_attemptSeed == 0) m_attemptSeed = m_activeReplay.rngSeed;
+            GameToolbox::fast_srand(m_attemptSeed);
+
+            // Force-disable vanilla click-between-steps so only recorded inputs drive sub-steps
+            pl->m_clickBetweenSteps = false;
+
+            log::info("DashReplay: {} '{}' (CBF={}, inputs={}, v2state={}, perTriggerRng={}, attempt={}, {})",
+                m_mode == ManagerMode::Rendering ? "export" : "dry-run",
+                m_activeReplay.levelName,
+                m_activeReplay.wasCBFActive,
+                m_activeReplay.inputs.size(),
+                (m_activeReplay.flags & kReplayFlagHasAttemptState) ? 1 : 0,
+                m_perTriggerRng ? 1 : 0,
+                pl->m_attempts,
+                m_restoreLog);
 
             // Temporarily pause live CBF input polling while our replay injects recorded substeps
             setCBFSoftDisabled(true);
@@ -258,8 +309,11 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
                             res.maxDriftPx,
                             guardNote
                         );
+                        appendHistory("export", "success", fmt::format("\"frames\":{},\"secs\":{:.1f},\"drift\":{:.2f},\"corr\":{}",
+                            res.framesRendered, res.elapsedSeconds, res.maxDriftPx, res.desyncCorrections));
                     } else {
                         body = fmt::format("<cr>Export failed:</c>\n{}", res.errorMessage);
+                        appendHistory("export", "error", fmt::format("\"msg\":\"{}\"", res.errorMessage));
                     }
                     presentAlert("DashReplay Export", std::move(body));
                 });
@@ -311,12 +365,16 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
         m_activeReplay.wasCBFActive = cbf->getSettingValue<bool>("soft-toggle") ? 0 : 1;
     }
 
-    // Generate & lock a fresh deterministic RNG seed for this attempt so replay matches 100%
-    std::random_device rd;
-    uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-    if (seed == 0) seed = 0x9E3779B97F4A7C15ULL;
-    GameToolbox::fast_srand(seed);
-    m_activeReplay.rngSeed = seed;
+    // Deterministic attempt seed (generated in onPlayLayerBeforeReset) + level-state snapshot
+    if (m_attemptSeed == 0) {
+        std::random_device rd;
+        m_attemptSeed = ((static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd())) | 1ULL;
+        m_perTriggerRng = true;
+    }
+    GameToolbox::fast_srand(m_attemptSeed);
+    m_activeReplay.rngSeed = m_attemptSeed;
+    if (m_perTriggerRng) m_activeReplay.flags |= kReplayFlagPerTriggerRng;
+    captureAttemptState(pl);
 
     m_stepIndex = 0;
     m_stepAccumDt = 0.0f;
@@ -333,11 +391,17 @@ void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
             m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
             auto path = getCompletionReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
             if (saveReplayToFile(m_activeReplay, path)) {
-                log::info("DashReplay: saved completion replay for '{}' ({} inputs, {} randoms, {} anchors)",
+                log::info("DashReplay: saved completion replay for '{}' ({} inputs, CBF={}, attempt={}, {} items, {} random activations, {} anchors)",
                     m_activeReplay.levelName,
                     m_activeReplay.inputs.size(),
-                    m_activeReplay.randoms.size(),
+                    m_activeReplay.wasCBFActive,
+                    m_activeReplay.attemptNumber,
+                    m_activeReplay.itemCounts.size(),
+                    m_randomsReplayed,
                     m_activeReplay.anchors.size());
+                appendHistory("record", "completion", fmt::format("\"inputs\":{},\"cbf\":{},\"attempt\":{},\"items\":{},\"rand\":{}",
+                    m_activeReplay.inputs.size(), m_activeReplay.wasCBFActive, m_activeReplay.attemptNumber,
+                    m_activeReplay.itemCounts.size(), m_randomsReplayed));
             }
         }
     } else if (m_mode == ManagerMode::Verifying) {
@@ -356,9 +420,12 @@ void ReplayManager::onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player
             m_activeReplay.maxPercent = static_cast<uint8_t>(std::clamp(pct, 0, 100));
         }
     } else if (m_mode == ManagerMode::Verifying) {
+        // Level killed us before the first recorded click -> scripted attempt-1 death, retry silently
+        if (tryWarmupRetry(pl)) return;
         // Stop verification cleanly on death
         finishVerification(pl, true);
     } else if (m_mode == ManagerMode::Rendering) {
+        if (tryWarmupRetry(pl)) return;
         // If replay unexpectedly dies during render despite Desync Guard, stop cleanly
         finishRendering(pl, true);
     }
@@ -395,6 +462,9 @@ void ReplayManager::onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt) {
     m_stepIndex++;
     m_stepAccumDt = 0.0f;
     m_currentFullStepDt = (dt > 1e-6f) ? dt : (1.0f / 240.0f);
+    m_cbfP1Split = false;
+    m_cbfP2Split = false;
+    m_cbfP2Handled = false;
 
     if (m_mode == ManagerMode::Recording) {
         if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
@@ -412,7 +482,12 @@ void ReplayManager::onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt) {
         // Otherwise an input-step anchor (recorded before handleButton with pre-jump yVel=0)
         // would overwrite a freshly triggered Robot/Cube jump velocity back to 0!
         checkOrCorrectAnchor(bgl);
-        injectStepInputsAtBoundary(bgl, m_stepIndex, 0.001f);
+        if (!m_activeReplay.wasCBFActive) {
+            // Vanilla recordings: GD applied the queued click at the start of the tick
+            injectStepInputsAtBoundary(bgl, m_stepIndex, 0.001f);
+        }
+        // CBF recordings: ALL inputs are applied inside P1's PlayerObject::update exactly where
+        // Click Between Frames applied them (see handlePlayerReplayUpdate)
 
         if (m_mode == ManagerMode::Verifying && m_activeReplay.totalSteps > 0) {
             if (!m_activeReplay.isCompleted && m_stepIndex >= m_activeReplay.totalSteps) {
@@ -523,47 +598,293 @@ void ReplayManager::injectStepInputsAtBoundary(GJBaseGameLayer* bgl, uint32_t st
     }
 }
 
-bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDelta, std::function<void(float)> const& origUpdate) {
-    if (!isReplaying() || m_splittingSubstep) return false;
-    auto* bgl = GJBaseGameLayer::get();
-    if (!bgl || player != bgl->m_player1) return false;
+namespace {
+// Mirrors CBF's decomp_resetCollisionLog (needed for wave after a mid-step split)
+void resetCollisionLog(PlayerObject* p) {
+    if (!p) return;
+    if (p->m_collisionLogTop) p->m_collisionLogTop->removeAllObjects();
+    if (p->m_collisionLogBottom) p->m_collisionLogBottom->removeAllObjects();
+    if (p->m_collisionLogLeft) p->m_collisionLogLeft->removeAllObjects();
+    if (p->m_collisionLogRight) p->m_collisionLogRight->removeAllObjects();
+    p->m_lastCollisionLeft = -1;
+    p->m_lastCollisionRight = -1;
+    p->m_lastCollisionBottom = -1;
+    p->m_lastCollisionTop = -1;
+}
 
-    // Check if there are mid-step (CBF sub-frame) inputs scheduled on m_stepIndex
+constexpr double kSmallestFloat = std::numeric_limits<float>::min();
+} // namespace
+
+// Faithful port of Click Between Frames' PlayerObject::update step splitting, driven by the
+// recorded sub-step fractions instead of live input timestamps. A recorded subFrac > 0 means
+// CBF actually split this step (it was not "buffering"); subFrac == 0 means CBF applied the
+// click at the start of the step with a normal full update.
+bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDelta, std::function<void(float)> const& origUpdate) {
+    if (!isReplaying() || m_cbfMidStep) return false;
+    if (!m_activeReplay.wasCBFActive) return false;
+    auto* pl = PlayLayer::get();
+    if (!pl || !player) return false;
+
+    if (player == pl->m_player2) {
+        // P2 was already advanced inside P1's split step (exactly like CBF) -> skip its own update
+        return m_cbfP2Handled;
+    }
+    if (player != pl->m_player1) return false;
+
+    // Gather this step's inputs (and any overdue ones)
     std::vector<InputEvent> midInputs;
     while (m_inputCursor < m_activeReplay.inputs.size()) {
         auto const& ev = m_activeReplay.inputs[m_inputCursor];
         if (ev.step > m_stepIndex) break;
-        if (ev.step == m_stepIndex) {
+        m_inputCursor++;
+        if (ev.step == m_stepIndex && ev.subFrac > 0.0f) {
             midInputs.push_back(ev);
-            m_inputCursor++;
         } else {
-            // Catch up any overdue input immediately
-            m_inputCursor++;
-            injectButtonTracked(bgl, ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
+            // Buffered click (CBF applied it before a full update) or overdue input
+            injectButtonTracked(pl, ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
         }
     }
-
     if (midInputs.empty()) return false;
 
-    m_splittingSubstep = true;
-    float elapsedFrac = 0.0f;
+    PlayerObject* p1 = player;
+    PlayerObject* p2 = pl->m_player2;
+    bool isDual = pl->m_gameState.m_isDualMode;
+
+    bool clickThisStep = false;
+    bool releaseThisStep = false;
     for (auto const& ev : midInputs) {
-        float targetFrac = std::clamp(ev.subFrac, elapsedFrac, 0.999f);
-        float segFrac = targetFrac - elapsedFrac;
-        if (segFrac > 1e-4f) {
-            float subDt = stepDelta * segFrac;
-            origUpdate(subDt);
-            bgl->checkCollisions(player, subDt, true);
-            player->updateRotation(subDt);
-            elapsedFrac = targetFrac;
-        }
-        injectButtonTracked(bgl, ev.down != 0, static_cast<int>(ev.button), ev.isPlayer1 != 0);
+        if (ev.down) clickThisStep = true;
+        else releaseThisStep = true;
     }
 
-    float remFrac = std::max(1e-4f, 1.0f - elapsedFrac);
-    origUpdate(stepDelta * remFrac);
-    m_splittingSubstep = false;
+    bool p1StartedOnGround = p1->m_isOnGround;
+    bool p2StartedOnGround = p2 ? p2->m_isOnGround : false;
+    m_cbfP1Pos = p1->getPosition();
+    if (p2) m_cbfP2Pos = p2->getPosition();
+
+    bool p2NotBuffering = p2 && (
+        p2StartedOnGround
+        || p2->m_isDashing
+        || (p2->m_isDart || p2->m_isBird || p2->m_isShip || p2->m_isSwing)
+        || (p2->m_isRobot && releaseThisStep)
+        || (p2->m_touchingRings && p2->m_touchingRings->count() && clickThisStep)
+        || (isDual && p1->m_touchingRings && p1->m_touchingRings->count() && clickThisStep));
+
+    m_cbfP1Split = true; // recorded subFrac > 0 => CBF split P1 on this step
+    m_cbfP2Split = p2NotBuffering && isDual;
+
+    // Rebuild CBF's per-substep delta factors from cumulative recorded fractions
+    struct Seg { double factor; InputEvent const* ev; };
+    std::vector<Seg> segs;
+    double elapsed = 0.0;
+    for (auto const& ev : midInputs) {
+        double t = static_cast<double>(ev.subFrac);
+        segs.push_back({ std::clamp(t - elapsed, kSmallestFloat, 1.0), &ev });
+        elapsed = t;
+    }
+    segs.push_back({ std::max(kSmallestFloat, 1.0 - elapsed), nullptr });
+
+    m_cbfMidStep = true;
+    bool firstLoop = true;
+    for (auto const& seg : segs) {
+        bool endStep = (seg.ev == nullptr);
+        float substepDelta = static_cast<float>(stepDelta * seg.factor);
+        m_cbfRotationDelta = substepDelta;
+
+        // P1
+        origUpdate(substepDelta);
+        if (!endStep) {
+            if (firstLoop && ((p1->m_yVelocity < 0) ^ p1->m_isUpsideDown)) p1->m_isOnGround = p1StartedOnGround;
+            if (!p1->m_isOnSlope || p1->m_isDart) pl->checkCollisions(p1, 0.0f, true);
+            else pl->checkCollisions(p1, stepDelta, true);
+            p1->updateRotation(substepDelta);
+            resetCollisionLog(p1);
+        }
+
+        // P2 (CBF advances P2 inside P1's update and skips P2's own update this step)
+        if (p2) {
+            if (m_cbfP2Split) {
+                p2->update(substepDelta);
+                if (!endStep) {
+                    if (firstLoop && ((p2->m_yVelocity < 0) ^ p2->m_isUpsideDown)) p2->m_isOnGround = p2StartedOnGround;
+                    if (!p2->m_isOnSlope || p2->m_isDart) pl->checkCollisions(p2, 0.0f, true);
+                    else pl->checkCollisions(p2, stepDelta, true);
+                    p2->updateRotation(substepDelta);
+                    resetCollisionLog(p2);
+                }
+            } else if (endStep) {
+                p2->update(stepDelta);
+            }
+        }
+
+        // CBF applies the click between this substep and the next one
+        if (!endStep) {
+            injectButtonTracked(pl, seg.ev->down != 0, static_cast<int>(seg.ev->button), seg.ev->isPlayer1 != 0);
+        }
+        firstLoop = false;
+    }
+    m_cbfMidStep = false;
+    m_cbfP2Handled = true;
     return true;
+}
+
+bool ReplayManager::handleUpdateRotation(PlayerObject* player, std::function<void(float)> const& origRotate) {
+    if (!isReplaying() || m_cbfMidStep || !m_activeReplay.wasCBFActive) return false;
+    auto* pl = PlayLayer::get();
+    if (!pl || !player) return false;
+    if (player == pl->m_player1 && m_cbfP1Split) {
+        // Finish only the remaining rotation of the last substep, and restore pre-step position for
+        // move triggers / spider (identical to CBF)
+        origRotate(m_cbfRotationDelta);
+        player->m_lastPosition = m_cbfP1Pos;
+        return true;
+    }
+    if (player == pl->m_player2 && m_cbfP2Split) {
+        origRotate(m_cbfRotationDelta);
+        player->m_lastPosition = m_cbfP2Pos;
+        return true;
+    }
+    return false;
+}
+
+bool ReplayManager::beginRandomTrigger(GameObject* trigger, uint64_t& savedSeed) {
+    if (!trigger || !m_perTriggerRng || !PlayLayer::get()) return false;
+    auto* eff = static_cast<EffectGameObject*>(trigger);
+
+    auto mix = [](uint64_t x) {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    };
+    uint32_t xb = 0, yb = 0;
+    float sx = trigger->m_startPosition.x, sy = trigger->m_startPosition.y;
+    std::memcpy(&xb, &sx, 4);
+    std::memcpy(&yb, &sy, 4);
+    uint64_t key = mix(static_cast<uint64_t>(trigger->m_objectID));
+    key = mix(key ^ (static_cast<uint64_t>(xb) << 32 | yb));
+    key = mix(key ^ (static_cast<uint64_t>(static_cast<uint32_t>(eff->m_targetGroupID)) << 32 |
+                     static_cast<uint32_t>(eff->m_centerGroupID)));
+
+    uint32_t idx = m_randActivations[key]++;
+    savedSeed = GameToolbox::getfast_srand();
+    uint64_t seed = mix(m_attemptSeed ^ key ^ (static_cast<uint64_t>(idx) * 0xD1B54A32D192ED03ULL));
+    GameToolbox::fast_srand(seed);
+    m_randomsReplayed++;
+    return true;
+}
+
+void ReplayManager::endRandomTrigger(uint64_t savedSeed) {
+    GameToolbox::fast_srand(savedSeed);
+}
+
+uint32_t ReplayManager::firstPressStep() const {
+    for (auto const& ev : m_activeReplay.inputs) {
+        if (ev.down) return ev.step;
+    }
+    return std::numeric_limits<uint32_t>::max();
+}
+
+bool ReplayManager::tryWarmupRetry(PlayLayer* pl) {
+    if (!pl || m_warmupRetries >= 3) return false;
+    uint32_t fp = firstPressStep();
+    if (m_stepIndex >= fp) return false; // a real click already happened -> genuine desync
+
+    m_warmupRetries++;
+    log::info("DashReplay: '{}' killed the player at step {} before the first recorded click (step {}) -> "
+              "treating as scripted attempt-1 death, warm-up retry #{}",
+        m_activeReplay.levelName, m_stepIndex, fp, m_warmupRetries);
+    appendHistory(m_mode == ManagerMode::Rendering ? "export" : "dry-run", "warmup",
+        fmt::format("\"deathStep\":{},\"firstPress\":{},\"retry\":{}", m_stepIndex, fp, m_warmupRetries));
+
+    ManagerMode mode = m_mode;
+    if (mode == ManagerMode::Rendering) {
+        OfflineRenderer::get().stop(true, 0, 0.0f); // discard partial video silently
+    }
+    m_pendingReplay = m_activeReplay;
+    m_pendingMode = mode;
+    m_hasPendingTask = true;
+    m_mode = ManagerMode::Recording; // let GD's normal respawn run in real time
+    m_renderHitComplete = false;
+    m_wasPausedInReplay = false;
+    m_cbfMidStep = m_cbfP1Split = m_cbfP2Split = m_cbfP2Handled = false;
+    m_activeReplay.clear();
+    m_stepIndex = 0;
+    return true;
+}
+
+void ReplayManager::captureAttemptState(PlayLayer* pl) {
+    if (!pl) return;
+    m_activeReplay.flags |= kReplayFlagHasAttemptState;
+    m_activeReplay.attemptNumber = pl->m_attempts;
+    m_activeReplay.persistentState.clear();
+    m_activeReplay.itemCounts.clear();
+    if (auto* em = pl->m_effectManager) {
+        m_activeReplay.persistentState = em->getPersistentStateString();
+        for (auto const& [id, val] : em->m_itemCountMap) {
+            if (val != 0) m_activeReplay.itemCounts.emplace_back(id, val);
+        }
+        std::sort(m_activeReplay.itemCounts.begin(), m_activeReplay.itemCounts.end());
+    }
+}
+
+void ReplayManager::restoreAttemptStateBeforeReset(PlayLayer* pl) {
+    auto const& r = m_pendingReplay;
+    if (!pl || !(r.flags & kReplayFlagHasAttemptState)) return;
+    // resetLevel() increments the attempt counter, so pre-set it one lower
+    if (r.attemptNumber > 0) {
+        pl->m_attempts = r.attemptNumber - 1;
+    }
+    if (auto* em = pl->m_effectManager; em && !r.persistentState.empty()) {
+        em->loadPersistentStateString(r.persistentState);
+    }
+}
+
+void ReplayManager::verifyAttemptStateAfterReset(PlayLayer* pl) {
+    auto const& r = m_activeReplay;
+    m_restoreLog.clear();
+    if (!pl) return;
+    if (!(r.flags & kReplayFlagHasAttemptState)) {
+        m_restoreLog = "legacy replay (no attempt state)";
+        return;
+    }
+    if (r.attemptNumber > 0 && pl->m_attempts != r.attemptNumber) {
+        m_restoreLog += fmt::format("attempts {}->{} ", pl->m_attempts, r.attemptNumber);
+        pl->m_attempts = r.attemptNumber;
+    }
+    if (auto* em = pl->m_effectManager) {
+        if (!r.persistentState.empty() && em->getPersistentStateString() != r.persistentState) {
+            em->loadPersistentStateString(r.persistentState);
+            m_restoreLog += "persistent-reloaded ";
+        }
+        for (auto const& [id, val] : r.itemCounts) {
+            if (em->countForItem(id) != val) {
+                em->updateCountForItem(id, val);
+                m_restoreLog += fmt::format("item{}={} ", id, val);
+            }
+        }
+    }
+    if (m_restoreLog.empty()) m_restoreLog = fmt::format("attempt state OK (attempt {}, {} items)", r.attemptNumber, r.itemCounts.size());
+}
+
+void ReplayManager::appendHistory(std::string const& kind, std::string const& result, std::string const& extra) {
+    auto esc = [](std::string s) {
+        std::string o;
+        for (char c : s) {
+            if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(c); }
+            else if (c == '\n' || c == '\r') o += ' ';
+            else o.push_back(c);
+        }
+        return o;
+    };
+    std::string level = !m_activeReplay.levelName.empty() ? m_activeReplay.levelName : m_renderLevelName;
+    int32_t id = m_activeReplay.levelID;
+    auto path = std::filesystem::path(Mod::get()->getSaveDir().c_str()) / "history.jsonl";
+    std::ofstream out(path, std::ios::app);
+    if (!out.is_open()) return;
+    out << fmt::format("{{\"t\":\"{}\",\"kind\":\"{}\",\"result\":\"{}\",\"level\":\"{}\",\"id\":{},\"ver\":\"{}\"{}{}}}\n",
+        timestampNow(), kind, result, esc(level), id, Mod::get()->getVersion().toVString(),
+        extra.empty() ? "" : ",", extra);
 }
 
 bool ReplayManager::handleSchedulerUpdate(float dt, std::function<void(float)> const& origUpdate) {
@@ -726,6 +1047,15 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
     s.totalExpectedSteps = m_activeReplay.totalSteps;
 
     bool wasCBF = (m_activeReplay.wasCBFActive != 0);
+    uint32_t deathStep = m_stepIndex;
+    uint32_t firstPress = firstPressStep();
+    appendHistory("dry-run", died ? "fail" : "pass", fmt::format(
+        "\"step\":{},\"total\":{},\"firstPress\":{},\"drift\":{:.2f},\"corr\":{},\"cbf\":{},\"rand\":{},\"warmups\":{},\"state\":\"{}\"",
+        deathStep, s.totalExpectedSteps, firstPress == std::numeric_limits<uint32_t>::max() ? 0u : firstPress,
+        s.maxDriftPx, m_desyncCorrections, wasCBF ? 1 : 0, s.randomsReplayed, m_warmupRetries, m_restoreLog));
+    log::info("DashReplay: dry-run {} at step {}/{} (drift {:.2f}px, {} corrections, CBF={}, warmups={}, {})",
+        died ? "FAILED" : "PASSED", deathStep, s.totalExpectedSteps, s.maxDriftPx, m_desyncCorrections,
+        wasCBF ? 1 : 0, m_warmupRetries, m_restoreLog);
     setCBFSoftDisabled(false);
     m_mode = ManagerMode::Recording;
     m_wasPausedInReplay = false;
@@ -749,13 +1079,14 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
         "Steps verified: {} / {}\n"
         "Max drift: <cy>{:.2f} px</c> ({} anchors)\n"
         "Desync Guard corrections: {}\n"
-        "Random triggers locked: {} | CBF: {}",
+        "Random trigger activations: {} | CBF: {}{}",
         verdict,
         s.stepsReplayed, s.totalExpectedSteps,
         s.maxDriftPx, s.anchorsChecked,
         m_desyncCorrections,
         s.randomsReplayed,
-        wasCBF ? "Yes" : "No"
+        wasCBF ? "Yes" : "No",
+        m_warmupRetries > 0 ? fmt::format("\n<cy>Attempt-1 death skipped ({} warm-up retry)</c>", m_warmupRetries) : std::string()
     );
 
     // Queue alert BEFORE deferred pl->onQuit() so it appears cleanly once LevelInfoLayer finishes fading in
@@ -769,6 +1100,11 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
 }
 
 void ReplayManager::finishRendering(PlayLayer* pl, bool diedEarly) {
+    if (diedEarly) {
+        appendHistory("export", "aborted", fmt::format("\"step\":{},\"total\":{},\"drift\":{:.2f},\"corr\":{},\"cbf\":{},\"warmups\":{},\"state\":\"{}\"",
+            m_stepIndex, m_activeReplay.totalSteps, m_maxDriftPx, m_desyncCorrections,
+            m_activeReplay.wasCBFActive, m_warmupRetries, m_restoreLog));
+    }
     OfflineRenderer::get().stop(diedEarly, m_desyncCorrections, m_maxDriftPx);
     setCBFSoftDisabled(false);
     m_mode = ManagerMode::Recording;

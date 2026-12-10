@@ -10,7 +10,8 @@ namespace dashreplay {
 
 namespace {
 constexpr uint32_t kReplayMagic = 0x50525244; // 'DRRP'
-constexpr uint32_t kReplayVersion = 1;
+constexpr uint32_t kReplayVersion = 2;
+constexpr uint32_t kReplayMinVersion = 1;
 
 std::string sanitizeKey(int32_t levelID, std::string const& levelName) {
     if (levelID > 0) {
@@ -42,9 +43,9 @@ void writeString(std::ofstream& out, std::string const& s) {
     if (len > 0) out.write(s.data(), len);
 }
 
-bool readString(std::ifstream& in, std::string& s) {
+bool readString(std::ifstream& in, std::string& s, uint32_t maxLen = 4096) {
     uint32_t len = 0;
-    if (!readPod(in, len) || len > 4096) return false;
+    if (!readPod(in, len) || len > maxLen) return false;
     s.resize(len);
     if (len > 0 && !in.read(s.data(), len)) return false;
     return true;
@@ -92,6 +93,17 @@ bool saveReplayToFile(ReplayData const& replay, std::filesystem::path const& pat
     writePod(out, replay.isPractice);
     writePod(out, replay.maxPercent);
 
+    // v2 attempt-state block
+    writePod(out, replay.flags);
+    writePod(out, replay.attemptNumber);
+    writeString(out, replay.persistentState);
+    uint32_t itemCount = static_cast<uint32_t>(replay.itemCounts.size());
+    writePod(out, itemCount);
+    for (auto const& [id, val] : replay.itemCounts) {
+        writePod(out, id);
+        writePod(out, val);
+    }
+
     uint32_t inputCount = static_cast<uint32_t>(replay.inputs.size());
     writePod(out, inputCount);
     if (inputCount > 0) {
@@ -138,7 +150,7 @@ std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path) 
 
     uint32_t magic = 0, version = 0;
     if (!readPod(in, magic) || magic != kReplayMagic) return std::nullopt;
-    if (!readPod(in, version) || version != kReplayVersion) return std::nullopt;
+    if (!readPod(in, version) || version < kReplayMinVersion || version > kReplayVersion) return std::nullopt;
 
     ReplayData replay;
     if (!readPod(in, replay.levelID)) return std::nullopt;
@@ -153,6 +165,20 @@ std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path) 
     if (!readPod(in, replay.isCompleted)) return std::nullopt;
     if (!readPod(in, replay.isPractice)) return std::nullopt;
     if (!readPod(in, replay.maxPercent)) return std::nullopt;
+
+    if (version >= 2) {
+        if (!readPod(in, replay.flags)) return std::nullopt;
+        if (!readPod(in, replay.attemptNumber)) return std::nullopt;
+        if (!readString(in, replay.persistentState, 1u << 20)) return std::nullopt;
+        uint32_t itemCount = 0;
+        if (!readPod(in, itemCount) || itemCount > 100'000) return std::nullopt;
+        replay.itemCounts.reserve(itemCount);
+        for (uint32_t i = 0; i < itemCount; ++i) {
+            int32_t id = 0, val = 0;
+            if (!readPod(in, id) || !readPod(in, val)) return std::nullopt;
+            replay.itemCounts.emplace_back(id, val);
+        }
+    }
 
     if (!std::isfinite(replay.tps) || replay.tps <= 0.0f ||
         !std::isfinite(replay.durationSeconds) || replay.durationSeconds < 0.0f) {

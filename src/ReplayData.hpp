@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dashreplay {
@@ -43,6 +44,10 @@ static_assert(sizeof(InputEvent) == 12 && std::is_trivially_copyable_v<InputEven
 static_assert(sizeof(RandomEvent) == 12 && std::is_trivially_copyable_v<RandomEvent>, "RandomEvent ABI mismatch");
 static_assert(sizeof(PhysicsAnchor) == 40 && std::is_trivially_copyable_v<PhysicsAnchor>, "PhysicsAnchor ABI mismatch");
 
+// ReplayData::flags bits (format v2+)
+constexpr uint32_t kReplayFlagPerTriggerRng = 1u << 0; // Random triggers reseeded per (trigger, activation)
+constexpr uint32_t kReplayFlagHasAttemptState = 1u << 1; // attemptNumber / persistent items captured
+
 struct ReplayData {
     int32_t levelID = 0;
     std::string levelName;
@@ -57,6 +62,13 @@ struct ReplayData {
     uint8_t isPractice = 0;
     uint8_t maxPercent = 0;
 
+    // v2: level-state snapshot at the START of the recorded attempt, so levels that behave
+    // differently on attempt 1 (Attempts item compare / persistent items) replay identically.
+    uint32_t flags = 0;
+    int32_t attemptNumber = 0;
+    std::string persistentState;
+    std::vector<std::pair<int32_t, int32_t>> itemCounts;
+
     std::vector<InputEvent> inputs;
     std::vector<RandomEvent> randoms;
     std::vector<PhysicsAnchor> anchors;
@@ -70,6 +82,10 @@ struct ReplayData {
         isCompleted = 0;
         isPractice = 0;
         maxPercent = 0;
+        flags = 0;
+        attemptNumber = 0;
+        persistentState.clear();
+        itemCounts.clear();
         inputs.clear();
         randoms.clear();
         anchors.clear();

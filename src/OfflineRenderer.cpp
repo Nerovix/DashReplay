@@ -169,7 +169,8 @@ void OfflineRenderer::destroyFBO() {
 }
 
 bool OfflineRenderer::start(RenderConfig const& rawConfig, std::function<void(RenderResult)> onFinished) {
-    if (isBusy()) return false;
+    if (m_active.load(std::memory_order_acquire)) return false;
+    // A previous (e.g. cancelled warm-up) worker may still be flushing FFmpeg; wait for it.
     if (m_workerThread.joinable()) {
         m_workerThread.join();
     }

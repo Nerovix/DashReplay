@@ -5,6 +5,7 @@
 
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCScheduler.hpp>
+#include <Geode/modify/EffectGameObject.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
@@ -60,10 +61,10 @@ private:
         std::string statusLine;
         if (m_completion) {
             statusLine = fmt::format(
-                "Saved Completion: {:.1f}s | {} clicks | {} randoms | CBF: {}",
+                "Saved Completion: {:.1f}s | {} clicks | attempt #{} | CBF: {}",
                 m_completion->durationSeconds,
                 m_completion->inputs.size(),
-                m_completion->randoms.size(),
+                m_completion->attemptNumber,
                 m_completion->wasCBFActive ? "Yes" : "No"
             );
         } else {
@@ -258,6 +259,16 @@ class $modify(DRPlayerObject, PlayerObject) {
         PlayerObject::update(dt);
         mgr.onPlayerSubstepAccumulate(this, dt);
     }
+
+    void updateRotation(float dt) {
+        if (PlayLayer::get()) {
+            bool handled = ReplayManager::get().handleUpdateRotation(this, [this](float t) {
+                PlayerObject::updateRotation(t);
+            });
+            if (handled) return;
+        }
+        PlayerObject::updateRotation(dt);
+    }
 };
 
 class $modify(DRPlayLayer, PlayLayer) {
@@ -301,10 +312,27 @@ class $modify(DRPlayLayer, PlayLayer) {
 // ============================================================================
 
 class $modify(DRRandTrigger, RandTriggerGameObject) {
-    int getRandomGroupID() {
-        int res = RandTriggerGameObject::getRandomGroupID();
-        if (!PlayLayer::get()) return res;
-        return ReplayManager::get().onRandomTrigger(this, res);
+    // Advanced Random trigger (2068). getRandomGroupID() is inlined on macOS ARM, so hook the
+    // trigger itself and give each activation a deterministic seed.
+    void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
+        uint64_t saved = 0;
+        bool swapped = ReplayManager::get().beginRandomTrigger(this, saved);
+        RandTriggerGameObject::triggerObject(layer, uniqueID, remapKeys);
+        if (swapped) ReplayManager::get().endRandomTrigger(saved);
+    }
+};
+
+class $modify(DREffectTrigger, EffectGameObject) {
+    // Plain Random trigger (1912) is an EffectGameObject handled in EffectGameObject::triggerObject
+    void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
+        if (m_objectID != 1912) {
+            EffectGameObject::triggerObject(layer, uniqueID, remapKeys);
+            return;
+        }
+        uint64_t saved = 0;
+        bool swapped = ReplayManager::get().beginRandomTrigger(this, saved);
+        EffectGameObject::triggerObject(layer, uniqueID, remapKeys);
+        if (swapped) ReplayManager::get().endRandomTrigger(saved);
     }
 };
 

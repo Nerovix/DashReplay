@@ -5,6 +5,7 @@
 #include <Geode/Geode.hpp>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace dashreplay {
 
@@ -57,6 +58,14 @@ public:
     void onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bool isPlayer1);
     int onRandomTrigger(RandTriggerGameObject* trigger, int originalResult);
 
+    // Per-trigger deterministic RNG for Random (1912) / Advanced Random (2068) triggers.
+    // Returns true if the global fast_rand seed was swapped (caller must call endRandomTrigger).
+    bool beginRandomTrigger(GameObject* trigger, uint64_t& savedSeed);
+    void endRandomTrigger(uint64_t savedSeed);
+
+    // CBF-faithful rotation fix (mirrors Click Between Frames' updateRotation hook)
+    bool handleUpdateRotation(PlayerObject* player, std::function<void(float)> const& origRotate);
+
     // Replay playback inside PlayerObject::update (supports CBF-exact sub-step injection)
     bool handlePlayerReplayUpdate(PlayerObject* player, float stepDelta, std::function<void(float)> const& origUpdate);
 
@@ -80,6 +89,12 @@ private:
     void injectStepInputsAtBoundary(GJBaseGameLayer* bgl, uint32_t step, float maxSubFrac);
     void finishVerification(PlayLayer* pl, bool died);
     void finishRendering(PlayLayer* pl, bool diedEarly);
+    bool tryWarmupRetry(PlayLayer* pl);
+    void captureAttemptState(PlayLayer* pl);
+    void restoreAttemptStateBeforeReset(PlayLayer* pl);
+    void verifyAttemptStateAfterReset(PlayLayer* pl);
+    void appendHistory(std::string const& kind, std::string const& result, std::string const& extra);
+    uint32_t firstPressStep() const;
 
     ManagerMode m_mode = ManagerMode::Recording;
     bool m_hasPendingTask = false;
@@ -112,6 +127,26 @@ private:
     bool m_inSchedulerStep = false;
     bool m_wasPausedInReplay = false;
     bool m_heldButtons[2][4] = {};
+
+    // CBF-faithful sub-step replay state
+    bool m_cbfMidStep = false;
+    bool m_cbfP1Split = false;
+    bool m_cbfP2Split = false;
+    bool m_cbfP2Handled = false;
+    float m_cbfRotationDelta = 0.0f;
+    cocos2d::CCPoint m_cbfP1Pos;
+    cocos2d::CCPoint m_cbfP2Pos;
+
+    // Attempt seed + per-trigger RNG activation counters
+    uint64_t m_attemptSeed = 0;
+    bool m_perTriggerRng = false;
+    std::unordered_map<uint64_t, uint32_t> m_randActivations;
+
+    // Warm-up retries for levels that kill the player on attempt 1 by design
+    uint32_t m_warmupRetries = 0;
+    bool m_restoreAttemptState = false;
+    std::string m_restoreLog;
+
     double m_renderTime = 0.0;
     double m_postCompleteTime = 0.0;
     bool m_renderHitComplete = false;
