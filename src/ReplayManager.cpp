@@ -233,6 +233,10 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
             m_postCompleteTime = 0.0;
             m_renderHitComplete = false;
             m_wasPausedInReplay = false;
+            m_driftLogLines = 0;
+            m_driftLogReset = true;
+            m_lastInjStep = 0;
+            m_lastInjDown = -1;
             m_cbfMidStep = false;
             m_cbfP1Split = false;
             m_cbfP2Split = false;
@@ -420,11 +424,13 @@ void ReplayManager::onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player
             m_activeReplay.maxPercent = static_cast<uint8_t>(std::clamp(pct, 0, 100));
         }
     } else if (m_mode == ManagerMode::Verifying) {
+        logDeathContext(pl, "verify-death");
         // Level killed us before the first recorded click -> scripted attempt-1 death, retry silently
         if (tryWarmupRetry(pl)) return;
         // Stop verification cleanly on death
         finishVerification(pl, true);
     } else if (m_mode == ManagerMode::Rendering) {
+        logDeathContext(pl, "render-death");
         if (tryWarmupRetry(pl)) return;
         // If replay unexpectedly dies during render despite Desync Guard, stop cleanly
         finishRendering(pl, true);
@@ -562,6 +568,8 @@ int ReplayManager::onRandomTrigger(RandTriggerGameObject* trigger, int originalR
 
 void ReplayManager::injectButtonTracked(GJBaseGameLayer* bgl, bool down, int button, bool isPlayer1) {
     int pIdx = isPlayer1 ? 0 : 1;
+    m_lastInjStep = m_stepIndex;
+    m_lastInjDown = down ? 1 : 0;
     if (button >= 0 && button < 4) {
         m_heldButtons[pIdx][button] = down;
     }
@@ -1009,6 +1017,21 @@ void ReplayManager::checkOrCorrectAnchor(GJBaseGameLayer* bgl) {
     if (drift > m_maxDriftPx) m_maxDriftPx = drift;
     m_anchorsChecked++;
 
+    if (isReplaying() && drift > 0.05f && m_driftLogLines < 120) {
+        auto* p = bgl->m_player1;
+        appendDriftLog(fmt::format(
+            "step={} t={:.2f}s drift={:.3f} dx={:.3f} dy={:.3f} yvel(rec={:.2f} now={:.2f}) rot(rec={:.1f} now={:.1f}) "
+            "mode[ship={} ufo={} ball={} wave={} robot={} spider={} swing={} dual={}] ground={} flipped(rec={} now={}) "
+            "lastInput(step={} down={}) nextInput(step={} sub={:.3f} down={})",
+            m_stepIndex, m_stepIndex / 240.0, drift, dx, dy, a.p1yVel, static_cast<float>(p->m_yVelocity), a.p1rot, p->getRotation(),
+            p->m_isShip, p->m_isBird, p->m_isBall, p->m_isDart, p->m_isRobot, p->m_isSpider, p->m_isSwing,
+            bgl->m_gameState.m_isDualMode ? 1 : 0, p->m_isOnGround, a.p1Flipped, p->m_isUpsideDown ? 1 : 0,
+            m_lastInjStep, m_lastInjDown,
+            m_inputCursor < m_activeReplay.inputs.size() ? m_activeReplay.inputs[m_inputCursor].step : 0,
+            m_inputCursor < m_activeReplay.inputs.size() ? m_activeReplay.inputs[m_inputCursor].subFrac : 0.0f,
+            m_inputCursor < m_activeReplay.inputs.size() ? static_cast<int>(m_activeReplay.inputs[m_inputCursor].down) : -1));
+    }
+
     // Desync Guard only intervenes on genuine divergence (> 6.0 px), never on harmless sub-pixel
     // jitter, so Robot/Cube trails stay 100% smooth without micro-snap sawtooths!
     if (isReplaying() &&
@@ -1120,6 +1143,36 @@ void ReplayManager::finishRendering(PlayLayer* pl, bool diedEarly) {
     if (pl) {
         deferQuitPlayLayer(pl);
     }
+}
+
+void ReplayManager::appendDriftLog(std::string const& line) {
+    auto path = std::filesystem::path(Mod::get()->getSaveDir().c_str()) / "drift.log";
+    std::ofstream out(path, m_driftLogReset ? (std::ios::out | std::ios::trunc) : (std::ios::out | std::ios::app));
+    if (!out.is_open()) return;
+    if (m_driftLogReset) {
+        out << fmt::format("# {} replay of '{}' (id {}) CBF={} totalSteps={} anchors={} inputs={}\n",
+            m_mode == ManagerMode::Rendering ? "export" : "dry-run", m_activeReplay.levelName, m_activeReplay.levelID,
+            m_activeReplay.wasCBFActive, m_activeReplay.totalSteps, m_activeReplay.anchors.size(), m_activeReplay.inputs.size());
+        m_driftLogReset = false;
+    }
+    out << line << "\n";
+    m_driftLogLines++;
+}
+
+void ReplayManager::logDeathContext(PlayLayer* pl, char const* why) {
+    if (!pl || !pl->m_player1) return;
+    auto* p = pl->m_player1;
+    // nearest recorded anchor at or before the current step
+    PhysicsAnchor const* best = nullptr;
+    for (auto const& a : m_activeReplay.anchors) {
+        if (a.step <= m_stepIndex) best = &a; else break;
+    }
+    appendDriftLog(fmt::format(
+        "DEATH/END ({}) step={} t={:.2f}s pos=({:.1f},{:.1f}) yvel={:.2f} percent={} mode[ship={} ufo={} ball={} wave={} robot={} spider={} swing={}] "
+        "nearestAnchor(step={} x={:.1f} y={:.1f}) lastInput(step={} down={})",
+        why, m_stepIndex, m_stepIndex / 240.0, p->m_position.x, p->m_position.y, static_cast<float>(p->m_yVelocity), pl->getCurrentPercentInt(),
+        p->m_isShip, p->m_isBird, p->m_isBall, p->m_isDart, p->m_isRobot, p->m_isSpider, p->m_isSwing,
+        best ? best->step : 0, best ? best->p1x : 0.f, best ? best->p1y : 0.f, m_lastInjStep, m_lastInjDown));
 }
 
 } // namespace dashreplay

@@ -94,6 +94,8 @@ private:
     void restoreAttemptStateBeforeReset(PlayLayer* pl);
     void verifyAttemptStateAfterReset(PlayLayer* pl);
     void appendHistory(std::string const& kind, std::string const& result, std::string const& extra);
+    void appendDriftLog(std::string const& line);
+    void logDeathContext(PlayLayer* pl, char const* why);
     uint32_t firstPressStep() const;
 
     ManagerMode m_mode = ManagerMode::Recording;
@@ -146,6 +148,12 @@ private:
     uint32_t m_warmupRetries = 0;
     bool m_restoreAttemptState = false;
     std::string m_restoreLog;
+
+    // Diagnostics: where does replay first diverge from the recording?
+    uint32_t m_lastInjStep = 0;
+    int m_lastInjDown = -1;
+    int m_driftLogLines = 0;
+    bool m_driftLogReset = true;
 
     double m_renderTime = 0.0;
     double m_postCompleteTime = 0.0;

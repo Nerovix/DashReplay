@@ -49,6 +49,7 @@ private:
         auto pracPath = getPracticeReplayPath(level->m_levelID.value(), level->m_levelName);
         m_completion = loadReplayFromFile(compPath);
         m_practice = loadReplayFromFile(pracPath);
+        if (m_practice && m_practice->isPractice) m_practice.reset(); // practice-mode segments are not 0% runs
 
         auto size = m_mainLayer->getContentSize();
 
