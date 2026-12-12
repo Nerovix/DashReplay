@@ -153,6 +153,10 @@ private:
     uint32_t m_lastInjStep = 0;
     int m_lastInjDown = -1;
     int m_driftLogLines = 0;
+    uint32_t m_softCorrections = 0;
+    double m_prevStepX = 0.0;
+    double m_prevStepAdv = 0.0;
+    int m_stepAdvLogLines = 0;
     bool m_driftLogReset = true;
 
     double m_renderTime = 0.0;

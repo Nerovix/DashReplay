@@ -234,6 +234,10 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
             m_renderHitComplete = false;
             m_wasPausedInReplay = false;
             m_driftLogLines = 0;
+            m_softCorrections = 0;
+            m_prevStepX = 0.0;
+            m_prevStepAdv = 0.0;
+            m_stepAdvLogLines = 0;
             m_driftLogReset = true;
             m_lastInjStep = 0;
             m_lastInjDown = -1;
@@ -487,6 +491,18 @@ void ReplayManager::onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt) {
         // CRITICAL ORDER: Check/correct start-of-step anchor STRICTLY BEFORE injecting inputs!
         // Otherwise an input-step anchor (recorded before handleButton with pre-jump yVel=0)
         // would overwrite a freshly triggered Robot/Cube jump velocity back to 0!
+        if (bgl->m_player1) {
+            double x = bgl->m_player1->m_position.x;
+            double adv = x - m_prevStepX;
+            if (m_prevStepX != 0.0 && m_prevStepAdv > 0.0 && std::abs(adv - m_prevStepAdv) > 0.02 && m_stepAdvLogLines < 80) {
+                m_stepAdvLogLines++;
+                appendDriftLog(fmt::format("STEPADV step={} adv={:.4f} prevAdv={:.4f} lastInput(step={} down={}) ground={} yvel={:.2f}",
+                    m_stepIndex, adv, m_prevStepAdv, m_lastInjStep, m_lastInjDown,
+                    bgl->m_player1->m_isOnGround, static_cast<float>(bgl->m_player1->m_yVelocity)));
+            }
+            m_prevStepAdv = adv;
+            m_prevStepX = x;
+        }
         checkOrCorrectAnchor(bgl);
         if (!m_activeReplay.wasCBFActive) {
             // Vanilla recordings: GD applied the queued click at the start of the tick
@@ -1032,6 +1048,24 @@ void ReplayManager::checkOrCorrectAnchor(GJBaseGameLayer* bgl) {
             m_inputCursor < m_activeReplay.inputs.size() ? static_cast<int>(m_activeReplay.inputs[m_inputCursor].down) : -1));
     }
 
+    // Soft rail-keeping: replay consistently lags the recording by fractions of a step after buffered
+    // air-clicks (see drift.log). A pure-X nudge keeps it on the recorded path without touching
+    // velocity/rotation, so jumps/orbs/portals stay in sync.
+    if (isReplaying() && Mod::get()->getSettingValue<bool>("desync-guard")) {
+        auto nudge = [&](PlayerObject* pl, float ax, float ay) {
+            if (!pl) return;
+            float ddx = ax - pl->m_position.x;
+            float ddy = std::abs(ay - pl->m_position.y);
+            if (std::abs(ddx) > 0.25f && std::abs(ddx) <= 6.0f && ddy < 1.5f) {
+                pl->m_position.x = ax;
+                pl->setPosition({ax, static_cast<float>(pl->m_position.y)});
+                m_softCorrections++;
+            }
+        };
+        nudge(bgl->m_player1, a.p1x, a.p1y);
+        if (dualActive) nudge(bgl->m_player2, a.p2x, a.p2y);
+    }
+
     // Desync Guard only intervenes on genuine divergence (> 6.0 px), never on harmless sub-pixel
     // jitter, so Robot/Cube trails stay 100% smooth without micro-snap sawtooths!
     if (isReplaying() &&
@@ -1073,9 +1107,9 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
     uint32_t deathStep = m_stepIndex;
     uint32_t firstPress = firstPressStep();
     appendHistory("dry-run", died ? "fail" : "pass", fmt::format(
-        "\"step\":{},\"total\":{},\"firstPress\":{},\"drift\":{:.2f},\"corr\":{},\"cbf\":{},\"rand\":{},\"warmups\":{},\"state\":\"{}\"",
+        "\"step\":{},\"total\":{},\"firstPress\":{},\"drift\":{:.2f},\"corr\":{},\"soft\":{},\"cbf\":{},\"rand\":{},\"warmups\":{},\"state\":\"{}\"",
         deathStep, s.totalExpectedSteps, firstPress == std::numeric_limits<uint32_t>::max() ? 0u : firstPress,
-        s.maxDriftPx, m_desyncCorrections, wasCBF ? 1 : 0, s.randomsReplayed, m_warmupRetries, m_restoreLog));
+        s.maxDriftPx, m_desyncCorrections, m_softCorrections, wasCBF ? 1 : 0, s.randomsReplayed, m_warmupRetries, m_restoreLog));
     log::info("DashReplay: dry-run {} at step {}/{} (drift {:.2f}px, {} corrections, CBF={}, warmups={}, {})",
         died ? "FAILED" : "PASSED", deathStep, s.totalExpectedSteps, s.maxDriftPx, m_desyncCorrections,
         wasCBF ? 1 : 0, m_warmupRetries, m_restoreLog);
