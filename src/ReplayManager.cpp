@@ -386,6 +386,9 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
 
     m_stepIndex = 0;
     m_stepAccumDt = 0.0f;
+    m_recPrevX = 0.0;
+    m_recPrevAdv = 0.0;
+    m_recAdvLines = 0;
 }
 
 void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
@@ -483,6 +486,18 @@ void ReplayManager::onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt) {
                 m_activeReplay.maxPercent = static_cast<uint8_t>(std::clamp(pct, 0, 100));
             }
         }
+        if (bgl->m_player1) {
+            double x = bgl->m_player1->m_position.x;
+            double adv = x - m_recPrevX;
+            if (m_recPrevX != 0.0 && m_recPrevAdv > 0.5 && adv > 0.05 && std::abs(adv - m_recPrevAdv) > 0.02 && m_recAdvLines < 60) {
+                m_recAdvLines++;
+                appendRecLog(fmt::format("REC '{}' step={} adv={:.4f} prevAdv={:.4f} lastLive(step={} sub={:.4f} down={}) ground={} yvel={:.2f} cbf={}",
+                    m_activeReplay.levelName, m_stepIndex, adv, m_recPrevAdv, m_lastLiveStep, m_lastLiveSub, m_lastLiveDown,
+                    bgl->m_player1->m_isOnGround, static_cast<float>(bgl->m_player1->m_yVelocity), m_activeReplay.wasCBFActive));
+            }
+            m_recPrevAdv = adv;
+            m_recPrevX = x;
+        }
         // Record a lightweight physics anchor every 24 steps (~0.1s)
         if (m_stepIndex % 24 == 0) {
             recordPhysicsAnchor(bgl);
@@ -558,6 +573,9 @@ void ReplayManager::onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bo
     ev.down = down ? 1 : 0;
     ev.isPlayer1 = isPlayer1 ? 1 : 0;
     m_activeReplay.inputs.push_back(ev);
+    m_lastLiveStep = m_stepIndex;
+    m_lastLiveSub = subFrac;
+    m_lastLiveDown = down ? 1 : 0;
     // Note: Do NOT record mid-input anchors here — periodic start-of-step anchors in
     // onPhysicsStepBegin stay cleanly aligned with step boundaries and never store pre-jump yVel=0
     // on top of jump ticks.
@@ -1207,6 +1225,14 @@ void ReplayManager::logDeathContext(PlayLayer* pl, char const* why) {
         why, m_stepIndex, m_stepIndex / 240.0, p->m_position.x, p->m_position.y, static_cast<float>(p->m_yVelocity), pl->getCurrentPercentInt(),
         p->m_isShip, p->m_isBird, p->m_isBall, p->m_isDart, p->m_isRobot, p->m_isSpider, p->m_isSwing,
         best ? best->step : 0, best ? best->p1x : 0.f, best ? best->p1y : 0.f, m_lastInjStep, m_lastInjDown));
+}
+
+void ReplayManager::appendRecLog(std::string const& line) {
+    auto path = std::filesystem::path(Mod::get()->getSaveDir().c_str()) / "record_adv.log";
+    std::error_code ec;
+    auto sz = std::filesystem::exists(path, ec) ? std::filesystem::file_size(path, ec) : 0;
+    std::ofstream out(path, sz > 300000 ? (std::ios::out | std::ios::trunc) : (std::ios::out | std::ios::app));
+    if (out.is_open()) out << line << "\n";
 }
 
 } // namespace dashreplay
