@@ -494,7 +494,7 @@ void ReplayManager::onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt) {
         if (bgl->m_player1) {
             double x = bgl->m_player1->m_position.x;
             double adv = x - m_prevStepX;
-            if (m_prevStepX != 0.0 && m_prevStepAdv > 0.0 && std::abs(adv - m_prevStepAdv) > 0.02 && m_stepAdvLogLines < 80) {
+            if (m_prevStepX != 0.0 && m_prevStepAdv > 0.5 && adv > 0.05 && std::abs(adv - m_prevStepAdv) > 0.02 && m_stepAdvLogLines < 80) {
                 m_stepAdvLogLines++;
                 appendDriftLog(fmt::format("STEPADV step={} adv={:.4f} prevAdv={:.4f} lastInput(step={} down={}) ground={} yvel={:.2f}",
                     m_stepIndex, adv, m_prevStepAdv, m_lastInjStep, m_lastInjDown,
