@@ -53,7 +53,7 @@ public:
     void onTogglePracticeMode(bool practiceMode);
 
     // Physics / Input / RNG hooks
-    void onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt);
+    void onPhysicsStepBegin(PlayLayer* pl, float dt, bool isHalfTick);
     void onPlayerSubstepAccumulate(PlayerObject* player, float stepDelta);
     void onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bool isPlayer1);
     int onRandomTrigger(RandTriggerGameObject* trigger, int originalResult);
@@ -95,9 +95,9 @@ private:
     void verifyAttemptStateAfterReset(PlayLayer* pl);
     void appendHistory(std::string const& kind, std::string const& result, std::string const& extra);
     void appendDriftLog(std::string const& line);
-    void appendRecLog(std::string const& line);
     void logDeathContext(PlayLayer* pl, char const* why);
     uint32_t firstPressStep() const;
+    void savePracticeClipIfBetter(PlayLayer* pl);
 
     ManagerMode m_mode = ManagerMode::Recording;
     bool m_hasPendingTask = false;
@@ -113,8 +113,14 @@ private:
     size_t m_inputCursor = 0;
     size_t m_randomCursor = 0;
     size_t m_anchorCursor = 0;
+    size_t m_stepScaleCursor = 0;
     bool m_injectingInput = false;
     bool m_splittingSubstep = false;
+    bool m_useSubstepReplay = false;
+    bool m_inVanillaHalfTick = false;
+    bool m_hadInputThisStep = false;
+    uint32_t m_deathStep = 0;
+    std::unordered_map<int32_t, uint8_t> m_bestPracticePct;
 
     // CBF restore state
     bool m_cbfWasSoftDisabled = false;
@@ -150,21 +156,11 @@ private:
     bool m_restoreAttemptState = false;
     std::string m_restoreLog;
 
-    // Diagnostics: where does replay first diverge from the recording?
+    // Diagnostics (only written during Verifying / Rendering, never during live play)
     uint32_t m_lastInjStep = 0;
     int m_lastInjDown = -1;
     int m_driftLogLines = 0;
     uint32_t m_softCorrections = 0;
-    double m_prevStepX = 0.0;
-    double m_prevStepAdv = 0.0;
-    int m_stepAdvLogLines = 0;
-    // Recording-side diagnostics (record_adv.log): which live steps moved the player by a non-constant amount?
-    double m_recPrevX = 0.0;
-    double m_recPrevAdv = 0.0;
-    int m_recAdvLines = 0;
-    uint32_t m_lastLiveStep = 0;
-    float m_lastLiveSub = 0.f;
-    int m_lastLiveDown = -1;
     bool m_driftLogReset = true;
 
     double m_renderTime = 0.0;

@@ -218,7 +218,7 @@ class $modify(DRBaseGameLayer, GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto* pl = PlayLayer::get();
         if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
-            ReplayManager::get().onPhysicsStepBegin(this, dt);
+            ReplayManager::get().onPhysicsStepBegin(pl, dt, isHalfTick);
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }

@@ -10,7 +10,7 @@ namespace dashreplay {
 
 namespace {
 constexpr uint32_t kReplayMagic = 0x50525244; // 'DRRP'
-constexpr uint32_t kReplayVersion = 2;
+constexpr uint32_t kReplayVersion = 3;
 constexpr uint32_t kReplayMinVersion = 1;
 
 std::string sanitizeKey(int32_t levelID, std::string const& levelName) {
@@ -122,6 +122,12 @@ bool saveReplayToFile(ReplayData const& replay, std::filesystem::path const& pat
         out.write(reinterpret_cast<char const*>(replay.anchors.data()), anchorCount * sizeof(PhysicsAnchor));
     }
 
+    uint32_t scaleCount = static_cast<uint32_t>(replay.stepScales.size());
+    writePod(out, scaleCount);
+    if (scaleCount > 0) {
+        out.write(reinterpret_cast<char const*>(replay.stepScales.data()), scaleCount * sizeof(StepScaleEvent));
+    }
+
     out.flush();
     bool ok = out.good();
     out.close();
@@ -222,6 +228,21 @@ std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path) 
     for (auto const& a : replay.anchors) {
         if (!std::isfinite(a.p1x) || !std::isfinite(a.p1y) || !std::isfinite(a.p1yVel) || !std::isfinite(a.p1rot)) {
             return std::nullopt;
+        }
+    }
+
+    if (version >= 3 && remainingBytes() >= sizeof(uint32_t)) {
+        uint32_t scaleCount = 0;
+        if (!readPod(in, scaleCount) || scaleCount > 1'000'000) return std::nullopt;
+        if (static_cast<uint64_t>(scaleCount) * sizeof(StepScaleEvent) > remainingBytes()) return std::nullopt;
+        replay.stepScales.resize(scaleCount);
+        if (scaleCount > 0 && !in.read(reinterpret_cast<char*>(replay.stepScales.data()), scaleCount * sizeof(StepScaleEvent))) {
+            return std::nullopt;
+        }
+        for (auto& s : replay.stepScales) {
+            if (!std::isfinite(s.totalFactor) || s.totalFactor <= 0.0f || s.totalFactor > 4.0f) {
+                s.totalFactor = 1.0f;
+            }
         }
     }
 

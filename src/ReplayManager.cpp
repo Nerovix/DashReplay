@@ -225,6 +225,19 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
             m_inputCursor = 0;
             m_randomCursor = 0;
             m_anchorCursor = 0;
+            m_stepScaleCursor = 0;
+            m_inVanillaHalfTick = false;
+            m_hadInputThisStep = false;
+            m_deathStep = 0;
+            m_useSubstepReplay = (m_activeReplay.wasCBFActive != 0);
+            if (!m_useSubstepReplay && (m_activeReplay.flags & kReplayFlagTrueSubstepPos)) {
+                for (auto const& ev : m_activeReplay.inputs) {
+                    if (ev.subFrac > 0.001f && ev.subFrac < 0.99f) {
+                        m_useSubstepReplay = true;
+                        break;
+                    }
+                }
+            }
             m_maxDriftPx = 0.0f;
             m_anchorsChecked = 0;
             m_randomsReplayed = 0;
@@ -235,9 +248,6 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
             m_wasPausedInReplay = false;
             m_driftLogLines = 0;
             m_softCorrections = 0;
-            m_prevStepX = 0.0;
-            m_prevStepAdv = 0.0;
-            m_stepAdvLogLines = 0;
             m_driftLogReset = true;
             m_lastInjStep = 0;
             m_lastInjDown = -1;
@@ -347,17 +357,7 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
     }
 
     // Standard live gameplay: save previous clean Normal 0%-start attempt >= 8% as Dry-Run clip
-    if (!m_activeReplay.isPractice &&
-        m_activeReplay.levelID == pl->m_level->m_levelID.value() &&
-        m_activeReplay.inputs.size() >= 4 && m_activeReplay.maxPercent >= 8 && !m_activeReplay.isCompleted) {
-        auto pPath = getPracticeReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
-        auto existing = loadReplayFromFile(pPath);
-        if (!existing || m_activeReplay.maxPercent >= existing->maxPercent) {
-            m_activeReplay.totalSteps = m_stepIndex;
-            m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
-            saveReplayToFile(m_activeReplay, pPath);
-        }
-    }
+    savePracticeClipIfBetter(pl);
 
     m_activeReplay.clear();
     m_activeReplay.levelID = pl->m_level->m_levelID.value();
@@ -381,14 +381,49 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
     }
     GameToolbox::fast_srand(m_attemptSeed);
     m_activeReplay.rngSeed = m_attemptSeed;
+    m_activeReplay.flags |= kReplayFlagTrueSubstepPos | kReplayFlagHasStepScales;
     if (m_perTriggerRng) m_activeReplay.flags |= kReplayFlagPerTriggerRng;
     captureAttemptState(pl);
 
     m_stepIndex = 0;
     m_stepAccumDt = 0.0f;
-    m_recPrevX = 0.0;
-    m_recPrevAdv = 0.0;
-    m_recAdvLines = 0;
+    m_inVanillaHalfTick = false;
+    m_hadInputThisStep = false;
+    m_deathStep = 0;
+}
+
+void ReplayManager::savePracticeClipIfBetter(PlayLayer* pl) {
+    if (!pl || !pl->m_level) return;
+    if (m_activeReplay.isPractice ||
+        m_activeReplay.levelID != pl->m_level->m_levelID.value() ||
+        m_activeReplay.inputs.size() < 4 ||
+        m_activeReplay.maxPercent < 8 ||
+        m_activeReplay.isCompleted) {
+        return;
+    }
+
+    int32_t lid = m_activeReplay.levelID;
+    auto it = m_bestPracticePct.find(lid);
+    if (it != m_bestPracticePct.end() && m_activeReplay.maxPercent < it->second) {
+        return; // Fast in-memory reject: zero disk I/O on non-PB resets
+    }
+
+    auto pPath = getPracticeReplayPath(lid, m_activeReplay.levelName);
+    if (it == m_bestPracticePct.end()) {
+        auto existing = loadReplayFromFile(pPath);
+        uint8_t existingPct = (existing && !existing->isPractice) ? existing->maxPercent : 0;
+        m_bestPracticePct[lid] = existingPct;
+        if (m_activeReplay.maxPercent < existingPct) {
+            return;
+        }
+    }
+
+    uint32_t effectiveSteps = (m_deathStep > 0) ? m_deathStep : m_stepIndex;
+    m_activeReplay.totalSteps = effectiveSteps;
+    m_activeReplay.durationSeconds = static_cast<float>(effectiveSteps) / 240.0f;
+    if (saveReplayToFile(m_activeReplay, pPath)) {
+        m_bestPracticePct[lid] = m_activeReplay.maxPercent;
+    }
 }
 
 void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
@@ -426,11 +461,21 @@ void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
 void ReplayManager::onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player) {
     if (!pl || !player) return;
     if (m_mode == ManagerMode::Recording) {
+        if (m_deathStep == 0) {
+            m_deathStep = m_stepIndex;
+        }
         int pct = pl->getCurrentPercentInt();
         if (pct > m_activeReplay.maxPercent) {
             m_activeReplay.maxPercent = static_cast<uint8_t>(std::clamp(pct, 0, 100));
         }
     } else if (m_mode == ManagerMode::Verifying) {
+        // Non-completed Dry-Run clip: reaching the recorded live death step cleanly is a PASS, not a desync!
+        if (!m_activeReplay.isCompleted &&
+            m_activeReplay.totalSteps > 16 &&
+            m_stepIndex + 8 >= m_activeReplay.totalSteps) {
+            finishVerification(pl, false);
+            return;
+        }
         logDeathContext(pl, "verify-death");
         // Level killed us before the first recorded click -> scripted attempt-1 death, retry silently
         if (tryWarmupRetry(pl)) return;
@@ -446,20 +491,15 @@ void ReplayManager::onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player
 
 void ReplayManager::onPlayLayerQuit(PlayLayer* pl) {
     if (m_mode == ManagerMode::Recording) {
-        if (!m_activeReplay.isPractice && pl && pl->m_level &&
-            m_activeReplay.levelID == pl->m_level->m_levelID.value() &&
-            isCleanZeroPercentAttempt(pl) &&
-            m_activeReplay.inputs.size() >= 4 && m_activeReplay.maxPercent >= 8 && !m_activeReplay.isCompleted) {
-            auto pPath = getPracticeReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
-            auto existing = loadReplayFromFile(pPath);
-            if (!existing || m_activeReplay.maxPercent >= existing->maxPercent) {
-                m_activeReplay.totalSteps = m_stepIndex;
-                m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
-                saveReplayToFile(m_activeReplay, pPath);
-            }
+        if (pl && isCleanZeroPercentAttempt(pl)) {
+            savePracticeClipIfBetter(pl);
         }
+        // Clear any pending warm-up retry task if the user exited PlayLayer mid-respawn
+        m_hasPendingTask = false;
+        setCBFSoftDisabled(false);
         m_activeReplay.clear();
         m_stepIndex = 0;
+        m_deathStep = 0;
     } else if (m_mode == ManagerMode::Rendering || m_mode == ManagerMode::Verifying) {
         cancelActiveTask(pl);
     }
@@ -471,78 +511,83 @@ void ReplayManager::onTogglePracticeMode(bool practiceMode) {
     }
 }
 
-void ReplayManager::onPhysicsStepBegin(GJBaseGameLayer* bgl, float dt) {
-    m_stepIndex++;
-    m_stepAccumDt = 0.0f;
-    m_currentFullStepDt = (dt > 1e-6f) ? dt : (1.0f / 240.0f);
-    m_cbfP1Split = false;
-    m_cbfP2Split = false;
-    m_cbfP2Handled = false;
-
+void ReplayManager::onPhysicsStepBegin(PlayLayer* pl, float dt, bool isHalfTick) {
     if (m_mode == ManagerMode::Recording) {
-        if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
+        // Vanilla GD Click Between Steps (0177) splits one 240Hz tick into two half-ticks, calling
+        // processCommands(dt/2, isHalfTick=true) twice. Keep both halves under the same m_stepIndex
+        // so the 2nd-half click naturally records subFrac ~= 0.5 without shifting step numbers.
+        if (isHalfTick && m_inVanillaHalfTick) {
+            m_inVanillaHalfTick = false;
+            return;
+        }
+
+        // Capture exact total PlayerObject::update delta factor of the step that just finished.
+        // On macOS, CBF's fmod(timestamp - lastFrameTime, stepDelta) can return negative values,
+        // causing CBF to advance PlayerObject::update by (1.0 + |inputTime|) on that click tick.
+        if (m_stepIndex > 0 && m_deathStep == 0 && m_activeReplay.wasCBFActive && m_hadInputThisStep) {
+            float fullStep60Hz = m_currentFullStepDt * 60.0f;
+            if (fullStep60Hz > 1e-5f) {
+                float totalFactor = m_stepAccumDt / fullStep60Hz;
+                if (totalFactor > 1.001f && totalFactor < 2.5f) {
+                    m_activeReplay.stepScales.push_back(StepScaleEvent{m_stepIndex, totalFactor});
+                }
+            }
+        }
+
+        m_stepIndex++;
+        m_stepAccumDt = 0.0f;
+        m_hadInputThisStep = false;
+        if (isHalfTick) {
+            m_inVanillaHalfTick = true;
+            m_currentFullStepDt = (dt > 1e-6f) ? (dt * 2.0f) : (1.0f / 240.0f);
+        } else {
+            m_inVanillaHalfTick = false;
+            m_currentFullStepDt = (dt > 1e-6f) ? dt : (1.0f / 240.0f);
+        }
+
+        if (m_deathStep == 0) {
             int pct = pl->getCurrentPercentInt();
             if (pct > m_activeReplay.maxPercent) {
                 m_activeReplay.maxPercent = static_cast<uint8_t>(std::clamp(pct, 0, 100));
             }
-        }
-        if (bgl->m_player1) {
-            double x = bgl->m_player1->m_position.x;
-            double adv = x - m_recPrevX;
-            if (m_recPrevX != 0.0 && m_recPrevAdv > 0.5 && adv > 0.05 && std::abs(adv - m_recPrevAdv) > 0.02 && m_recAdvLines < 60) {
-                m_recAdvLines++;
-                appendRecLog(fmt::format("REC '{}' step={} adv={:.4f} prevAdv={:.4f} lastLive(step={} sub={:.4f} down={}) ground={} yvel={:.2f} cbf={}",
-                    m_activeReplay.levelName, m_stepIndex, adv, m_recPrevAdv, m_lastLiveStep, m_lastLiveSub, m_lastLiveDown,
-                    bgl->m_player1->m_isOnGround, static_cast<float>(bgl->m_player1->m_yVelocity), m_activeReplay.wasCBFActive));
+            // Record a lightweight physics anchor every 24 steps (~0.1s) using live getPosition()
+            if (m_stepIndex % 24 == 0) {
+                recordPhysicsAnchor(pl);
             }
-            m_recPrevAdv = adv;
-            m_recPrevX = x;
         }
-        // Record a lightweight physics anchor every 24 steps (~0.1s)
-        if (m_stepIndex % 24 == 0) {
-            recordPhysicsAnchor(bgl);
-        }
-    } else if (isReplaying()) {
+        return;
+    }
+
+    if (isReplaying()) {
+        m_stepIndex++;
+        m_stepAccumDt = 0.0f;
+        m_currentFullStepDt = (dt > 1e-6f) ? dt : (1.0f / 240.0f);
+        m_cbfP1Split = false;
+        m_cbfP2Split = false;
+        m_cbfP2Handled = false;
+
         // CRITICAL ORDER: Check/correct start-of-step anchor STRICTLY BEFORE injecting inputs!
         // Otherwise an input-step anchor (recorded before handleButton with pre-jump yVel=0)
         // would overwrite a freshly triggered Robot/Cube jump velocity back to 0!
-        if (bgl->m_player1) {
-            double x = bgl->m_player1->m_position.x;
-            double adv = x - m_prevStepX;
-            if (m_prevStepX != 0.0 && m_prevStepAdv > 0.5 && adv > 0.05 && std::abs(adv - m_prevStepAdv) > 0.02 && m_stepAdvLogLines < 80) {
-                m_stepAdvLogLines++;
-                appendDriftLog(fmt::format("STEPADV step={} adv={:.4f} prevAdv={:.4f} lastInput(step={} down={}) ground={} yvel={:.2f}",
-                    m_stepIndex, adv, m_prevStepAdv, m_lastInjStep, m_lastInjDown,
-                    bgl->m_player1->m_isOnGround, static_cast<float>(bgl->m_player1->m_yVelocity)));
-            }
-            m_prevStepAdv = adv;
-            m_prevStepX = x;
+        checkOrCorrectAnchor(pl);
+        if (!m_useSubstepReplay) {
+            // Pure step-boundary recordings: GD applied the queued click at the start of the tick
+            injectStepInputsAtBoundary(pl, m_stepIndex, 0.001f);
         }
-        checkOrCorrectAnchor(bgl);
-        if (!m_activeReplay.wasCBFActive) {
-            // Vanilla recordings: GD applied the queued click at the start of the tick
-            injectStepInputsAtBoundary(bgl, m_stepIndex, 0.001f);
-        }
-        // CBF recordings: ALL inputs are applied inside P1's PlayerObject::update exactly where
-        // Click Between Frames applied them (see handlePlayerReplayUpdate)
+        // Substep recordings (CBF or vanilla Click Between Steps): ALL inputs are applied inside
+        // P1's PlayerObject::update at the exact recorded sub-step fraction (handlePlayerReplayUpdate).
 
         if (m_mode == ManagerMode::Verifying && m_activeReplay.totalSteps > 0) {
             if (!m_activeReplay.isCompleted && m_stepIndex >= m_activeReplay.totalSteps) {
-                if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
-                    finishVerification(pl, false);
-                }
+                finishVerification(pl, false);
             } else if (m_activeReplay.isCompleted && m_stepIndex >= m_activeReplay.totalSteps + 240) {
                 // Completion replay exceeded expected duration by >1s without hitting levelComplete -> desynced!
-                if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
-                    finishVerification(pl, true);
-                }
+                finishVerification(pl, true);
             }
         } else if (m_mode == ManagerMode::Rendering && !m_renderHitComplete &&
                    m_activeReplay.totalSteps > 0 && m_stepIndex >= m_activeReplay.totalSteps + 240 * 15) {
             // Hard safety cap so a stuck/stalled render can never loop forever and fill disk
-            if (auto* pl = typeinfo_cast<PlayLayer*>(bgl)) {
-                finishRendering(pl, true);
-            }
+            finishRendering(pl, true);
         }
     }
 }
@@ -555,7 +600,7 @@ void ReplayManager::onPlayerSubstepAccumulate(PlayerObject* player, float stepDe
 }
 
 void ReplayManager::onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bool isPlayer1) {
-    if (m_mode != ManagerMode::Recording || m_injectingInput) return;
+    if (m_mode != ManagerMode::Recording || m_injectingInput || m_deathStep > 0) return;
     if (auto* pl = PlayLayer::get(); !pl || pl->m_isPaused) return;
 
     // PlayerObject::update(stepDelta) uses 60Hz-scaled units (0.25 per 240Hz step),
@@ -573,12 +618,7 @@ void ReplayManager::onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bo
     ev.down = down ? 1 : 0;
     ev.isPlayer1 = isPlayer1 ? 1 : 0;
     m_activeReplay.inputs.push_back(ev);
-    m_lastLiveStep = m_stepIndex;
-    m_lastLiveSub = subFrac;
-    m_lastLiveDown = down ? 1 : 0;
-    // Note: Do NOT record mid-input anchors here — periodic start-of-step anchors in
-    // onPhysicsStepBegin stay cleanly aligned with step boundaries and never store pre-jump yVel=0
-    // on top of jump ticks.
+    m_hadInputThisStep = true;
     (void)bgl;
 }
 
@@ -663,7 +703,7 @@ constexpr double kSmallestFloat = std::numeric_limits<float>::min();
 // click at the start of the step with a normal full update.
 bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDelta, std::function<void(float)> const& origUpdate) {
     if (!isReplaying() || m_cbfMidStep) return false;
-    if (!m_activeReplay.wasCBFActive) return false;
+    if (!m_useSubstepReplay) return false;
     auto* pl = PlayLayer::get();
     if (!pl || !player) return false;
 
@@ -672,6 +712,17 @@ bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDel
         return m_cbfP2Handled;
     }
     if (player != pl->m_player1) return false;
+
+    // Look up recorded total delta factor for this step (handles macOS CBF negative-fmod overshoot > 1.0)
+    double targetTotalFactor = 1.0;
+    while (m_stepScaleCursor < m_activeReplay.stepScales.size() &&
+           m_activeReplay.stepScales[m_stepScaleCursor].step < m_stepIndex) {
+        m_stepScaleCursor++;
+    }
+    if (m_stepScaleCursor < m_activeReplay.stepScales.size() &&
+        m_activeReplay.stepScales[m_stepScaleCursor].step == m_stepIndex) {
+        targetTotalFactor = static_cast<double>(m_activeReplay.stepScales[m_stepScaleCursor++].totalFactor);
+    }
 
     // Gather this step's inputs (and any overdue ones)
     std::vector<InputEvent> midInputs;
@@ -724,7 +775,7 @@ bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDel
         segs.push_back({ std::clamp(t - elapsed, kSmallestFloat, 1.0), &ev });
         elapsed = t;
     }
-    segs.push_back({ std::max(kSmallestFloat, 1.0 - elapsed), nullptr });
+    segs.push_back({ std::max(kSmallestFloat, targetTotalFactor - elapsed), nullptr });
 
     m_cbfMidStep = true;
     bool firstLoop = true;
@@ -771,7 +822,7 @@ bool ReplayManager::handlePlayerReplayUpdate(PlayerObject* player, float stepDel
 }
 
 bool ReplayManager::handleUpdateRotation(PlayerObject* player, std::function<void(float)> const& origRotate) {
-    if (!isReplaying() || m_cbfMidStep || !m_activeReplay.wasCBFActive) return false;
+    if (!isReplaying() || m_cbfMidStep || !m_useSubstepReplay) return false;
     auto* pl = PlayLayer::get();
     if (!pl || !player) return false;
     if (player == pl->m_player1 && m_cbfP1Split) {
@@ -1009,17 +1060,22 @@ bool ReplayManager::handleSchedulerUpdate(float dt, std::function<void(float)> c
 
 void ReplayManager::recordPhysicsAnchor(GJBaseGameLayer* bgl) {
     if (!bgl || !bgl->m_player1) return;
+    // CRITICAL: Read getPosition() (live per-240Hz-step position), NOT m_position (+0xa30)!
+    // In GD 2.2, m_position is only copied from getPosition() ONCE per render frame after the
+    // physics sub-step loop finishes, so reading m_position makes anchors depend on live FPS/lag.
+    auto p1Pos = bgl->m_player1->getPosition();
     PhysicsAnchor a;
     a.step = m_stepIndex;
-    a.p1x = bgl->m_player1->m_position.x;
-    a.p1y = bgl->m_player1->m_position.y;
+    a.p1x = p1Pos.x;
+    a.p1y = p1Pos.y;
     a.p1yVel = static_cast<float>(bgl->m_player1->m_yVelocity);
     a.p1rot = bgl->m_player1->getRotation();
     a.p1Flipped = bgl->m_player1->m_isUpsideDown ? 1 : 0;
     a.isDual = bgl->m_gameState.m_isDualMode ? 1 : 0;
     if (a.isDual && bgl->m_player2) {
-        a.p2x = bgl->m_player2->m_position.x;
-        a.p2y = bgl->m_player2->m_position.y;
+        auto p2Pos = bgl->m_player2->getPosition();
+        a.p2x = p2Pos.x;
+        a.p2y = p2Pos.y;
         a.p2yVel = static_cast<float>(bgl->m_player2->m_yVelocity);
         a.p2rot = bgl->m_player2->getRotation();
         a.p2Flipped = bgl->m_player2->m_isUpsideDown ? 1 : 0;
@@ -1039,13 +1095,16 @@ void ReplayManager::checkOrCorrectAnchor(GJBaseGameLayer* bgl) {
     if (a.step != m_stepIndex) return;
     m_anchorCursor++;
 
-    float dx = bgl->m_player1->m_position.x - a.p1x;
-    float dy = bgl->m_player1->m_position.y - a.p1y;
+    bool trueSubstepPos = (m_activeReplay.flags & kReplayFlagTrueSubstepPos) != 0;
+    auto p1Pos = trueSubstepPos ? bgl->m_player1->getPosition() : bgl->m_player1->m_position;
+    float dx = p1Pos.x - a.p1x;
+    float dy = p1Pos.y - a.p1y;
     float drift = std::hypot(dx, dy);
     float p2Drift = 0.0f;
     bool dualActive = a.isDual && bgl->m_gameState.m_isDualMode && bgl->m_player2;
     if (dualActive) {
-        p2Drift = std::hypot(bgl->m_player2->m_position.x - a.p2x, bgl->m_player2->m_position.y - a.p2y);
+        auto p2Pos = trueSubstepPos ? bgl->m_player2->getPosition() : bgl->m_player2->m_position;
+        p2Drift = std::hypot(p2Pos.x - a.p2x, p2Pos.y - a.p2y);
         if (p2Drift > drift) drift = p2Drift;
     }
     if (drift > m_maxDriftPx) m_maxDriftPx = drift;
@@ -1066,10 +1125,10 @@ void ReplayManager::checkOrCorrectAnchor(GJBaseGameLayer* bgl) {
             m_inputCursor < m_activeReplay.inputs.size() ? static_cast<int>(m_activeReplay.inputs[m_inputCursor].down) : -1));
     }
 
-    // Soft rail-keeping: replay consistently lags the recording by fractions of a step after buffered
-    // air-clicks (see drift.log). A pure-X nudge keeps it on the recorded path without touching
-    // velocity/rotation, so jumps/orbs/portals stay in sync.
-    if (isReplaying() && Mod::get()->getSettingValue<bool>("desync-guard")) {
+    // Legacy v1/v2 fallback only: older recordings lacked stepScales (macOS CBF negative-fmod
+    // overshoot) and true per-substep positions, so keep soft X rail-keeping for backward compat.
+    // v3+ recordings have exact getPosition() + stepScales and need zero artificial nudging!
+    if (!trueSubstepPos && isReplaying() && Mod::get()->getSettingValue<bool>("desync-guard")) {
         auto nudge = [&](PlayerObject* pl, float ax, float ay) {
             if (!pl) return;
             float ddx = ax - pl->m_position.x;
@@ -1219,20 +1278,13 @@ void ReplayManager::logDeathContext(PlayLayer* pl, char const* why) {
     for (auto const& a : m_activeReplay.anchors) {
         if (a.step <= m_stepIndex) best = &a; else break;
     }
+    auto pos = p->getPosition();
     appendDriftLog(fmt::format(
         "DEATH/END ({}) step={} t={:.2f}s pos=({:.1f},{:.1f}) yvel={:.2f} percent={} mode[ship={} ufo={} ball={} wave={} robot={} spider={} swing={}] "
         "nearestAnchor(step={} x={:.1f} y={:.1f}) lastInput(step={} down={})",
-        why, m_stepIndex, m_stepIndex / 240.0, p->m_position.x, p->m_position.y, static_cast<float>(p->m_yVelocity), pl->getCurrentPercentInt(),
+        why, m_stepIndex, m_stepIndex / 240.0, pos.x, pos.y, static_cast<float>(p->m_yVelocity), pl->getCurrentPercentInt(),
         p->m_isShip, p->m_isBird, p->m_isBall, p->m_isDart, p->m_isRobot, p->m_isSpider, p->m_isSwing,
         best ? best->step : 0, best ? best->p1x : 0.f, best ? best->p1y : 0.f, m_lastInjStep, m_lastInjDown));
-}
-
-void ReplayManager::appendRecLog(std::string const& line) {
-    auto path = std::filesystem::path(Mod::get()->getSaveDir().c_str()) / "record_adv.log";
-    std::error_code ec;
-    auto sz = std::filesystem::exists(path, ec) ? std::filesystem::file_size(path, ec) : 0;
-    std::ofstream out(path, sz > 300000 ? (std::ios::out | std::ios::trunc) : (std::ios::out | std::ios::app));
-    if (out.is_open()) out << line << "\n";
 }
 
 } // namespace dashreplay

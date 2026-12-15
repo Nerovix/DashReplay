@@ -40,13 +40,21 @@ struct PhysicsAnchor {
     float p2rot = 0.0f;
 };
 
+struct StepScaleEvent {
+    uint32_t step = 0;
+    float totalFactor = 1.0f; // Total PlayerObject::update delta factor on this step (e.g. >1.0 under macOS CBF negative-fmod)
+};
+
 static_assert(sizeof(InputEvent) == 12 && std::is_trivially_copyable_v<InputEvent>, "InputEvent ABI mismatch");
 static_assert(sizeof(RandomEvent) == 12 && std::is_trivially_copyable_v<RandomEvent>, "RandomEvent ABI mismatch");
 static_assert(sizeof(PhysicsAnchor) == 40 && std::is_trivially_copyable_v<PhysicsAnchor>, "PhysicsAnchor ABI mismatch");
+static_assert(sizeof(StepScaleEvent) == 8 && std::is_trivially_copyable_v<StepScaleEvent>, "StepScaleEvent ABI mismatch");
 
 // ReplayData::flags bits (format v2+)
-constexpr uint32_t kReplayFlagPerTriggerRng = 1u << 0; // Random triggers reseeded per (trigger, activation)
+constexpr uint32_t kReplayFlagPerTriggerRng  = 1u << 0; // Random triggers reseeded per (trigger, activation)
 constexpr uint32_t kReplayFlagHasAttemptState = 1u << 1; // attemptNumber / persistent items captured
+constexpr uint32_t kReplayFlagTrueSubstepPos = 1u << 2; // Anchors record live getPosition() (frame-drop invariant)
+constexpr uint32_t kReplayFlagHasStepScales  = 1u << 3; // v3 stepScales table present (exact CBF substep total factor)
 
 struct ReplayData {
     int32_t levelID = 0;
@@ -72,6 +80,7 @@ struct ReplayData {
     std::vector<InputEvent> inputs;
     std::vector<RandomEvent> randoms;
     std::vector<PhysicsAnchor> anchors;
+    std::vector<StepScaleEvent> stepScales;
 
     void clear() {
         rngSeed = 0;
@@ -89,6 +98,7 @@ struct ReplayData {
         inputs.clear();
         randoms.clear();
         anchors.clear();
+        stepScales.clear();
     }
 };
 
