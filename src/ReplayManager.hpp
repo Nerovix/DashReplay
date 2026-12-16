@@ -131,6 +131,8 @@ private:
     void savePracticeClipIfBetter(PlayLayer* pl);
     void ensureQueueLoaded();
     void saveQueueToDisk() const;
+    void saveLevelCacheForItem(GJGameLevel* level, int32_t levelID, std::string const& levelName) const;
+    GJGameLevel* loadLevelFromCache(RenderQueueItem const& item) const;
     GJGameLevel* resolveLevelForQueueItem(RenderQueueItem const& item) const;
     void popActiveQueueItem();
     void startNextQueuedRender();

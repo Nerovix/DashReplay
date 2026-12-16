@@ -13,6 +13,7 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/RandTriggerGameObject.hpp>
+#include <Geode/ui/Notification.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/ScrollLayer.hpp>
 #include <Geode/utils/file.hpp>
@@ -77,7 +78,8 @@ private:
         m_mainLayer->addChild(listBg);
 
         m_scroll = geode::ScrollLayer::create({kListW, kListH});
-        m_scroll->setPosition({size.width / 2.f - kListW / 2.f, 158.f - kListH / 2.f});
+        // geode::ScrollLayer sets anchorPoint to (0.5, 0.5), so center it directly on listBg!
+        m_scroll->setPosition({size.width / 2.f, 158.f});
         m_mainLayer->addChild(m_scroll, 2);
 
         m_emptyLabel = CCLabelBMFont::create(
@@ -229,6 +231,7 @@ private:
         }
 
         m_scroll->scrollToTop();
+        handleTouchPriority(this);
         if (m_onChanged) m_onChanged();
     }
 
@@ -546,6 +549,21 @@ class $modify(DRBaseGameLayer, GJBaseGameLayer) {
         (void)self.setHookPriority("GJBaseGameLayer::handleButton", Priority::Late);
     }
 
+    void visit() {
+        auto* pl = PlayLayer::get();
+        auto& mgr = ReplayManager::get();
+        auto& renderer = OfflineRenderer::get();
+        if (pl && static_cast<GJBaseGameLayer*>(pl) == this &&
+            mgr.mode() == ManagerMode::Rendering &&
+            !pl->m_isPaused &&
+            !renderer.isInFboVisit() &&
+            renderer.canBlitToScreen() &&
+            renderer.blitLastFrameToScreen()) {
+            return;
+        }
+        GJBaseGameLayer::visit();
+    }
+
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto* pl = PlayLayer::get();
         if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
@@ -604,19 +622,6 @@ class $modify(DRPlayerObject, PlayerObject) {
 };
 
 class $modify(DRPlayLayer, PlayLayer) {
-    void visit() {
-        auto& mgr = ReplayManager::get();
-        auto& renderer = OfflineRenderer::get();
-        if (mgr.mode() == ManagerMode::Rendering &&
-            !this->m_isPaused &&
-            !renderer.isInFboVisit() &&
-            renderer.canBlitToScreen() &&
-            renderer.blitLastFrameToScreen()) {
-            return;
-        }
-        PlayLayer::visit();
-    }
-
     void resetLevel() {
         ReplayManager::get().onPlayLayerBeforeReset(this);
         PlayLayer::resetLevel();
@@ -840,12 +845,12 @@ class $modify(DREndLevelLayer, EndLevelLayer) {
         bool queued = mgr.isLevelQueued(pl->m_level->m_levelID.value(), pl->m_level->m_levelName);
 
         auto* spr = ButtonSprite::create(
-            queued ? "Queued" : "+ Queue",
+            queued ? "In Queue (Remove)" : "+ Render Queue",
             "goldFont.fnt",
             queued ? "GJ_button_01.png" : "GJ_button_02.png",
-            0.72f
+            0.70f
         );
-        spr->setScale(0.76f);
+        spr->setScale(0.74f);
         m_fields->m_queueSpr = spr;
 
         auto* btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(DREndLevelLayer::onToggleEndQueue));
@@ -856,6 +861,8 @@ class $modify(DREndLevelLayer, EndLevelLayer) {
         menu->setPosition({winSize.width / 2.f, winSize.height / 2.f - 134.f});
         menu->addChild(btn);
         m_mainLayer->addChild(menu, 10);
+        // Ensure our menu's touch priority sits above GJDropDownLayer's modal touch swallow
+        handleTouchPriority(this);
     }
 
     void onToggleEndQueue(CCObject*) {
@@ -866,14 +873,16 @@ class $modify(DREndLevelLayer, EndLevelLayer) {
 
         if (mgr.isLevelQueued(lid, level->m_levelName)) {
             mgr.dequeueLevel(lid, level->m_levelName);
-            m_fields->m_queueSpr->setString("+ Queue");
+            m_fields->m_queueSpr->setString("+ Render Queue");
             m_fields->m_queueSpr->updateBGImage("GJ_button_02.png");
+            geode::Notification::create("Removed from Render Queue", geode::NotificationIcon::Info, 1.4f)->show();
         } else {
             auto compPath = getCompletionReplayPath(lid, level->m_levelName);
             auto replay = loadReplayFromFile(compPath);
             if (replay && mgr.enqueueLevel(level, *replay)) {
-                m_fields->m_queueSpr->setString("Queued");
+                m_fields->m_queueSpr->setString("In Queue (Remove)");
                 m_fields->m_queueSpr->updateBGImage("GJ_button_01.png");
+                geode::Notification::create("Added to Render Queue!", geode::NotificationIcon::Success, 1.4f)->show();
             }
         }
     }

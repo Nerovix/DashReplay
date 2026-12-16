@@ -64,6 +64,17 @@ bool queueItemMatches(RenderQueueItem const& item, int32_t levelID, std::string 
 std::filesystem::path getRenderQueueFilePath() {
     return std::filesystem::path(Mod::get()->getSaveDir().c_str()) / "render_queue.json";
 }
+
+std::filesystem::path getLevelCachePath(int32_t levelID, std::string const& levelName) {
+    auto comp = getCompletionReplayPath(levelID, levelName);
+    auto s = comp.string();
+    const std::string suffix = "_completion.drp";
+    if (s.size() > suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        s.replace(s.size() - suffix.size(), suffix.size(), "_level.json");
+        return std::filesystem::path(s);
+    }
+    return comp.parent_path() / (comp.stem().string() + "_level.json");
+}
 } // namespace
 
 ReplayManager& ReplayManager::get() {
@@ -198,8 +209,14 @@ void ReplayManager::cancelActiveTask(PlayLayer* pl) {
 void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
     if (m_hasPendingTask && !matchesPendingLevel(pl->m_level)) {
-        // Discard stale pending task from a different level
+        // Discard stale pending task from a different level (and never leave queue stuck running!)
+        log::warn("DashReplay: pending replay for '{}' (id={}) did not match opened level '{}' (id={}); clearing task",
+            m_pendingReplay.levelName, m_pendingReplay.levelID,
+            pl->m_level->m_levelName, pl->m_level->m_levelID.value());
         m_hasPendingTask = false;
+        if (m_queueRunning) {
+            finishRenderQueue(true);
+        }
     }
     m_randActivations.clear();
 
@@ -523,6 +540,7 @@ void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
             auto path = getCompletionReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
             if (saveReplayToFile(m_activeReplay, path)) {
                 m_lastAttemptSavedCompletion = true;
+                saveLevelCacheForItem(pl->m_level, m_activeReplay.levelID, m_activeReplay.levelName);
                 log::info("DashReplay: saved completion replay for '{}' ({} inputs, CBF={}, attempt={}, {} items, {} random activations, {} anchors)",
                     m_activeReplay.levelName,
                     m_activeReplay.inputs.size(),
@@ -585,6 +603,9 @@ void ReplayManager::onPlayLayerQuit(PlayLayer* pl) {
         }
         // Clear any pending warm-up retry task if the user exited PlayLayer mid-respawn
         m_hasPendingTask = false;
+        if (m_queueRunning && !m_queueWaitingToLaunchNext) {
+            m_queueRunning = false;
+        }
         setCBFSoftDisabled(false);
         m_activeReplay.clear();
         m_stepIndex = 0;
@@ -1484,6 +1505,10 @@ bool ReplayManager::enqueueLevel(GJGameLevel* level, ReplayData const& replay) {
     entry.wasCBFActive = replay.wasCBFActive;
     entry.cachedLevel = level;
 
+    if (level && !std::string(level->m_levelString).empty()) {
+        saveLevelCacheForItem(level, lid, lname);
+    }
+
     for (auto& existing : m_renderQueue) {
         if (queueItemMatches(existing, lid, lname)) {
             existing = std::move(entry);
@@ -1505,8 +1530,10 @@ bool ReplayManager::dequeueLevel(int32_t levelID, std::string const& levelName) 
         return queueItemMatches(item, levelID, levelName);
     });
     if (it == m_renderQueue.end()) return false;
+    std::string removedName = it->levelName;
     m_renderQueue.erase(it);
     saveQueueToDisk();
+    log::info("DashReplay: removed '{}' from render queue ({} remaining)", removedName, m_renderQueue.size());
     return true;
 }
 
@@ -1523,28 +1550,125 @@ void ReplayManager::clearRenderQueue() {
     saveQueueToDisk();
 }
 
+void ReplayManager::saveLevelCacheForItem(GJGameLevel* level, int32_t levelID, std::string const& levelName) const {
+    if (!level || std::string(level->m_levelString).empty()) return;
+    auto path = getLevelCachePath(levelID, levelName);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    matjson::Value obj;
+    obj["levelID"] = level->m_levelID.value();
+    obj["levelName"] = std::string(level->m_levelName);
+    obj["levelString"] = std::string(level->m_levelString);
+    obj["creatorName"] = std::string(level->m_creatorName);
+    obj["audioTrack"] = level->m_audioTrack;
+    obj["songID"] = level->m_songID;
+    obj["songIDs"] = std::string(level->m_songIDs);
+    obj["sfxIDs"] = std::string(level->m_sfxIDs);
+    obj["levelType"] = static_cast<int32_t>(level->m_levelType);
+    obj["levelLength"] = level->m_levelLength;
+    obj["levelVersion"] = level->m_levelVersion;
+    obj["gameVersion"] = level->m_gameVersion;
+    obj["objectCount"] = level->m_objectCount.value();
+    obj["twoPlayerMode"] = level->m_twoPlayerMode;
+    obj["lowDetailMode"] = level->m_lowDetailMode;
+    obj["lowDetailModeToggled"] = level->m_lowDetailModeToggled;
+    obj["disableShake"] = level->m_disableShake;
+    obj["disableShakeToggled"] = level->m_disableShakeToggled;
+    obj["coins"] = level->m_coins;
+    obj["dailyID"] = level->m_dailyID.value();
+    obj["gauntletLevel"] = level->m_gauntletLevel;
+
+    auto tmpPath = path;
+    tmpPath += ".tmp";
+    std::ofstream out(tmpPath, std::ios::trunc);
+    if (!out.is_open()) return;
+    out << obj.dump(0);
+    out.flush();
+    bool ok = out.good();
+    out.close();
+    if (!ok) {
+        std::filesystem::remove(tmpPath, ec);
+        return;
+    }
+    std::filesystem::rename(tmpPath, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmpPath, path, ec);
+    }
+}
+
+GJGameLevel* ReplayManager::loadLevelFromCache(RenderQueueItem const& item) const {
+    auto path = getLevelCachePath(item.levelID, item.levelName);
+    std::ifstream in(path);
+    if (!in.is_open()) return nullptr;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+
+    auto parsed = matjson::parse(ss.str());
+    if (!parsed || !parsed.unwrap().isObject()) return nullptr;
+    auto const& v = parsed.unwrap();
+
+    std::string levelStr = v["levelString"].asString().unwrapOr("");
+    if (levelStr.empty()) return nullptr;
+
+    int32_t cachedId = static_cast<int32_t>(v["levelID"].asInt().unwrapOr(item.levelID));
+    if (item.levelID > 0 && cachedId != item.levelID) return nullptr;
+
+    auto* lvl = GJGameLevel::create();
+    if (!lvl) return nullptr;
+    lvl->m_levelID = cachedId;
+    lvl->m_levelName = v["levelName"].asString().unwrapOr(item.levelName);
+    lvl->m_levelString = std::move(levelStr);
+    lvl->m_creatorName = v["creatorName"].asString().unwrapOr("");
+    lvl->m_audioTrack = static_cast<int>(v["audioTrack"].asInt().unwrapOr(0));
+    lvl->m_songID = static_cast<int>(v["songID"].asInt().unwrapOr(0));
+    lvl->m_songIDs = v["songIDs"].asString().unwrapOr("");
+    lvl->m_sfxIDs = v["sfxIDs"].asString().unwrapOr("");
+    lvl->m_levelType = static_cast<GJLevelType>(v["levelType"].asInt().unwrapOr(item.levelType));
+    lvl->m_levelLength = static_cast<int>(v["levelLength"].asInt().unwrapOr(0));
+    lvl->m_levelVersion = static_cast<int>(v["levelVersion"].asInt().unwrapOr(1));
+    lvl->m_gameVersion = static_cast<int>(v["gameVersion"].asInt().unwrapOr(22));
+    lvl->m_objectCount = static_cast<int>(v["objectCount"].asInt().unwrapOr(0));
+    lvl->m_twoPlayerMode = v["twoPlayerMode"].asBool().unwrapOr(false);
+    lvl->m_lowDetailMode = v["lowDetailMode"].asBool().unwrapOr(false);
+    lvl->m_lowDetailModeToggled = v["lowDetailModeToggled"].asBool().unwrapOr(false);
+    lvl->m_disableShake = v["disableShake"].asBool().unwrapOr(false);
+    lvl->m_disableShakeToggled = v["disableShakeToggled"].asBool().unwrapOr(false);
+    lvl->m_coins = static_cast<int>(v["coins"].asInt().unwrapOr(0));
+    lvl->m_dailyID = static_cast<int>(v["dailyID"].asInt().unwrapOr(item.dailyID));
+    lvl->m_gauntletLevel = v["gauntletLevel"].asBool().unwrapOr(item.isGauntlet);
+    lvl->m_dontSave = true;
+    return lvl;
+}
+
 GJGameLevel* ReplayManager::resolveLevelForQueueItem(RenderQueueItem const& item) const {
-    if (item.cachedLevel && !std::string(item.cachedLevel->m_levelString).empty()) {
+    auto isValidMatch = [&](GJGameLevel* lvl) -> bool {
+        if (!lvl || std::string(lvl->m_levelString).empty()) return false;
+        if (item.levelID > 0) return lvl->m_levelID.value() == item.levelID;
+        return std::string(lvl->m_levelName) == item.levelName;
+    };
+
+    if (isValidMatch(item.cachedLevel.data())) {
         return item.cachedLevel.data();
     }
 
     auto* glm = GameLevelManager::sharedState();
     if (item.levelID > 0 && glm) {
         if (item.levelType == static_cast<int32_t>(GJLevelType::Main)) {
-            if (auto* mainLvl = glm->getMainLevel(item.levelID, false)) {
-                if (!std::string(mainLvl->m_levelString).empty()) return mainLvl;
+            if (auto* mainLvl = glm->getMainLevel(item.levelID, false); isValidMatch(mainLvl)) {
+                return mainLvl;
             }
         }
-        if (auto* saved = glm->getSavedLevel(item.levelID)) {
-            if (!std::string(saved->m_levelString).empty()) return saved;
+        if (auto* saved = glm->getSavedLevel(item.levelID); isValidMatch(saved)) {
+            return saved;
         }
         auto findInDict = [&](CCDictionary* dict) -> GJGameLevel* {
             if (!dict) return nullptr;
             auto checkObj = [&](CCObject* obj) -> GJGameLevel* {
                 if (auto* lvl = typeinfo_cast<GJGameLevel*>(obj)) {
-                    if (lvl->m_levelID.value() == item.levelID && !std::string(lvl->m_levelString).empty()) {
-                        return lvl;
-                    }
+                    if (isValidMatch(lvl)) return lvl;
                 }
                 return nullptr;
             };
@@ -1564,19 +1688,20 @@ GJGameLevel* ReplayManager::resolveLevelForQueueItem(RenderQueueItem const& item
         if (auto* l = findInDict(glm->m_onlineLevels)) return l;
         if (auto* l = findInDict(glm->m_dailyLevels)) return l;
         if (auto* l = findInDict(glm->m_gauntletLevels)) return l;
-        if (auto* mainLvl = glm->getMainLevel(item.levelID, false)) {
-            if (!std::string(mainLvl->m_levelString).empty()) return mainLvl;
-        }
     }
 
     if (item.levelID <= 0) {
         if (auto* llm = LocalLevelManager::sharedState(); llm && llm->m_localLevels) {
             for (auto* lvl : CCArrayExt<GJGameLevel*>(llm->m_localLevels)) {
-                if (lvl && std::string(lvl->m_levelName) == item.levelName && !std::string(lvl->m_levelString).empty()) {
-                    return lvl;
-                }
+                if (isValidMatch(lvl)) return lvl;
             }
         }
+    }
+
+    // Offline fallback: reconstruct from DashReplay's local level snapshot saved on completion/enqueue
+    if (auto* cached = loadLevelFromCache(item); isValidMatch(cached)) {
+        log::info("DashReplay: loaded '{}' (id={}) from local level cache", item.levelName, item.levelID);
+        return cached;
     }
 
     return nullptr;
@@ -1594,6 +1719,16 @@ void ReplayManager::popActiveQueueItem() {
 
 bool ReplayManager::startRenderQueue(std::string& outError) {
     ensureQueueLoaded();
+    // Self-heal stale m_queueRunning if nothing is actually running or pending
+    if (m_queueRunning &&
+        !isReplaying() &&
+        !m_hasPendingTask &&
+        !m_queueWaitingToLaunchNext &&
+        !OfflineRenderer::get().isBusy() &&
+        PlayLayer::get() == nullptr) {
+        log::warn("DashReplay: resetting stale m_queueRunning flag");
+        m_queueRunning = false;
+    }
     if (m_queueRunning) {
         outError = "Render queue is already running.";
         return false;
