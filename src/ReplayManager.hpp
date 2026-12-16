@@ -70,6 +70,8 @@ public:
     bool isQueueRunning() const { return m_queueRunning; }
     bool startRenderQueue(std::string& outError);
     bool lastAttemptSavedCompletion() const { return m_lastAttemptSavedCompletion; }
+    void registerMenuBadge(cocos2d::CCLabelBMFont* badge);
+    void refreshMenuBadge();
 
     // Safe scene-transition-aware alert presentation
     void presentAlert(std::string title, std::string body);
@@ -217,6 +219,7 @@ private:
     bool m_queueLoaded = false;
     bool m_queueRunning = false;
     bool m_queueWaitingToLaunchNext = false;
+    bool m_queueItemFinalizing = false;
     bool m_queueItemDesyncAborted = false;
     bool m_queueUserCancelled = false;
     bool m_lastAttemptSavedCompletion = false;
@@ -227,6 +230,7 @@ private:
     int32_t m_queueActiveLevelID = 0;
     std::string m_queueActiveLevelName;
     std::vector<QueueRunRecord> m_queueResults;
+    geode::WeakRef<cocos2d::CCLabelBMFont> m_menuBadge;
 };
 
 } // namespace dashreplay

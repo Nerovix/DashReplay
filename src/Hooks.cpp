@@ -787,6 +787,7 @@ class $modify(DRMenuLayer, MenuLayer) {
             btn->setID("dashreplay-queue-button"_spr);
             menu->addChild(btn);
             menu->updateLayout();
+            ReplayManager::get().registerMenuBadge(badge);
             refreshBadge();
         }
         return true;

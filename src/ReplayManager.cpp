@@ -345,14 +345,18 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
 
                 uint64_t sessionId = ++m_renderSessionId;
                 std::string levelNameCopy = m_renderLevelName;
+                int32_t levelIDCopy = m_activeReplay.levelID;
+                m_queueItemFinalizing = false;
                 m_queueItemDesyncAborted = false;
                 m_queueUserCancelled = false;
 
-                bool started = OfflineRenderer::get().start(cfg, [this, sessionId, levelNameCopy](RenderResult res) {
+                bool started = OfflineRenderer::get().start(cfg, [this, sessionId, levelNameCopy, levelIDCopy](RenderResult res) {
                     if (sessionId != m_renderSessionId) {
                         // Stale callback from a discarded warm-up retry attempt; ignore cleanly
                         return;
                     }
+
+                    m_queueItemFinalizing = false;
 
                     if (m_queueRunning) {
                         if (m_queueUserCancelled) {
@@ -399,6 +403,8 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
                     }
                     std::string body;
                     if (res.success) {
+                        // Also remove from Render Queue if this level happened to be queued
+                        dequeueLevel(levelIDCopy, levelNameCopy);
                         std::string guardNote = (res.desyncCorrections == 0)
                             ? "<cg>0 corrections (100% pure replay!)</c>"
                             : fmt::format("<cy>{} micro-corrections applied by Desync Guard</c>", res.desyncCorrections);
@@ -601,9 +607,10 @@ void ReplayManager::onPlayLayerQuit(PlayLayer* pl) {
         if (pl && isCleanZeroPercentAttempt(pl)) {
             savePracticeClipIfBetter(pl);
         }
-        // Clear any pending warm-up retry task if the user exited PlayLayer mid-respawn
+        // Clear any pending warm-up retry task if the user exited PlayLayer mid-respawn.
+        // Do NOT clear m_queueRunning while a finished queued export is still muxing MP4 in the background!
         m_hasPendingTask = false;
-        if (m_queueRunning && !m_queueWaitingToLaunchNext) {
+        if (m_queueRunning && !m_queueWaitingToLaunchNext && !m_queueItemFinalizing && !OfflineRenderer::get().isBusy()) {
             m_queueRunning = false;
         }
         setCBFSoftDisabled(false);
@@ -1355,6 +1362,9 @@ void ReplayManager::finishRendering(PlayLayer* pl, bool diedEarly) {
     }
     uint32_t deathStep = m_stepIndex;
     bool handledByQueue = false;
+    if (m_queueRunning) {
+        m_queueItemFinalizing = true;
+    }
     if (diedEarly && m_queueRunning) {
         m_queueItemDesyncAborted = true;
         popActiveQueueItem();
@@ -1520,6 +1530,7 @@ bool ReplayManager::enqueueLevel(GJGameLevel* level, ReplayData const& replay) {
 
     m_renderQueue.push_back(std::move(entry));
     saveQueueToDisk();
+    refreshMenuBadge();
     log::info("DashReplay: added '{}' to render queue ({} total)", lname, m_renderQueue.size());
     return true;
 }
@@ -1533,6 +1544,7 @@ bool ReplayManager::dequeueLevel(int32_t levelID, std::string const& levelName) 
     std::string removedName = it->levelName;
     m_renderQueue.erase(it);
     saveQueueToDisk();
+    refreshMenuBadge();
     log::info("DashReplay: removed '{}' from render queue ({} remaining)", removedName, m_renderQueue.size());
     return true;
 }
@@ -1542,12 +1554,32 @@ void ReplayManager::removeQueueAt(size_t index) {
     if (index >= m_renderQueue.size()) return;
     m_renderQueue.erase(m_renderQueue.begin() + static_cast<ptrdiff_t>(index));
     saveQueueToDisk();
+    refreshMenuBadge();
 }
 
 void ReplayManager::clearRenderQueue() {
     ensureQueueLoaded();
     m_renderQueue.clear();
     saveQueueToDisk();
+    refreshMenuBadge();
+}
+
+void ReplayManager::registerMenuBadge(CCLabelBMFont* badge) {
+    m_menuBadge = badge;
+    refreshMenuBadge();
+}
+
+void ReplayManager::refreshMenuBadge() {
+    if (auto badge = m_menuBadge.lock()) {
+        size_t count = renderQueueSize();
+        if (count > 0) {
+            badge->setString(fmt::format("Q:{}", count).c_str());
+            badge->setColor({110, 255, 140});
+        } else {
+            badge->setString("Q");
+            badge->setColor({220, 220, 220});
+        }
+    }
 }
 
 void ReplayManager::saveLevelCacheForItem(GJGameLevel* level, int32_t levelID, std::string const& levelName) const {
@@ -1714,6 +1746,7 @@ void ReplayManager::popActiveQueueItem() {
     if (it != m_renderQueue.end()) {
         m_renderQueue.erase(it);
         saveQueueToDisk();
+        refreshMenuBadge();
     }
 }
 
@@ -1747,6 +1780,7 @@ bool ReplayManager::startRenderQueue(std::string& outError) {
 
     m_queueRunning = true;
     m_queueWaitingToLaunchNext = false;
+    m_queueItemFinalizing = false;
     m_queueItemDesyncAborted = false;
     m_queueUserCancelled = false;
     m_queueLaunchDelay = 0.0f;
@@ -1818,8 +1852,10 @@ void ReplayManager::tickQueueAdvance(float dt) {
 void ReplayManager::finishRenderQueue(bool cancelledByUser) {
     m_queueRunning = false;
     m_queueWaitingToLaunchNext = false;
+    m_queueItemFinalizing = false;
     m_queueItemDesyncAborted = false;
     m_queueUserCancelled = false;
+    refreshMenuBadge();
 
     size_t okCount = 0;
     size_t failCount = 0;
