@@ -1540,12 +1540,23 @@ GJGameLevel* ReplayManager::resolveLevelForQueueItem(RenderQueueItem const& item
         }
         auto findInDict = [&](CCDictionary* dict) -> GJGameLevel* {
             if (!dict) return nullptr;
-            for (auto [key, obj] : CCDictionaryExt<std::string_view, CCObject*>(dict)) {
-                (void)key;
+            auto checkObj = [&](CCObject* obj) -> GJGameLevel* {
                 if (auto* lvl = typeinfo_cast<GJGameLevel*>(obj)) {
                     if (lvl->m_levelID.value() == item.levelID && !std::string(lvl->m_levelString).empty()) {
                         return lvl;
                     }
+                }
+                return nullptr;
+            };
+            if (dict->m_eDictType == CCDictionary::kCCDictInt) {
+                for (auto [key, obj] : CCDictionaryExt<int, CCObject*>(dict)) {
+                    (void)key;
+                    if (auto* lvl = checkObj(obj)) return lvl;
+                }
+            } else if (dict->m_eDictType == CCDictionary::kCCDictStr) {
+                for (auto [key, obj] : CCDictionaryExt<std::string_view, CCObject*>(dict)) {
+                    (void)key;
+                    if (auto* lvl = checkObj(obj)) return lvl;
                 }
             }
             return nullptr;

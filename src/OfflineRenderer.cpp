@@ -367,6 +367,9 @@ void OfflineRenderer::captureFrame(PlayLayer* playLayer, float renderTimeSeconds
     m_inFboVisit = false;
     m_hasRenderedFrame = true;
 
+    // Ensure our FBO is still bound in case a ShaderLayer or mod rebound a different FBO during visit()
+    glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+
     bool haveFrame = false;
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     if (m_pboEnabled) {
