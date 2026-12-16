@@ -43,6 +43,10 @@ public:
     void captureFrame(PlayLayer* playLayer, float renderTimeSeconds);
     void stop(bool cancelled = false, uint32_t desyncCorrections = 0, float maxDriftPx = 0.0f);
 
+    bool isInFboVisit() const { return m_inFboVisit; }
+    bool canBlitToScreen() const { return m_active.load(std::memory_order_acquire) && m_fbo != 0 && m_hasRenderedFrame; }
+    bool blitLastFrameToScreen();
+
     uint64_t framesCaptured() const { return m_framesCaptured.load(std::memory_order_relaxed); }
 
     static bool checkOutputDirWritable(std::filesystem::path const& dir, std::string& outError);
@@ -52,6 +56,8 @@ private:
     ~OfflineRenderer();
     bool createFBO(uint32_t w, uint32_t h);
     void destroyFBO();
+    void submitCapturedFrame();
+    void flushPendingPBO();
     void setBetterVisualsDisabled(bool disabled);
     void workerLoop(RenderConfig config, std::function<void(RenderResult)> onFinished);
 
@@ -81,12 +87,18 @@ private:
     bool m_bvWasEnabled = false;
     bool m_bvToggledByUs = false;
 
-    // OpenGL FBO resources (main thread only)
+    // OpenGL FBO & double-buffered PBO resources (main thread only)
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     GLuint m_fbo = 0;
     GLuint m_texture = 0;
     GLuint m_depthStencilRBO = 0;
+    GLuint m_pbos[2] = {0, 0};
+    bool m_pboEnabled = false;
+    bool m_pboPrimed = false;
+    int m_pboWriteIdx = 0;
+    bool m_inFboVisit = false;
+    bool m_hasRenderedFrame = false;
     GLint m_oldFBO = 0;
     GLint m_oldRBO = 0;
 };

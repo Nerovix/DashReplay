@@ -604,6 +604,19 @@ class $modify(DRPlayerObject, PlayerObject) {
 };
 
 class $modify(DRPlayLayer, PlayLayer) {
+    void visit() {
+        auto& mgr = ReplayManager::get();
+        auto& renderer = OfflineRenderer::get();
+        if (mgr.mode() == ManagerMode::Rendering &&
+            !this->m_isPaused &&
+            !renderer.isInFboVisit() &&
+            renderer.canBlitToScreen() &&
+            renderer.blitLastFrameToScreen()) {
+            return;
+        }
+        PlayLayer::visit();
+    }
+
     void resetLevel() {
         ReplayManager::get().onPlayLayerBeforeReset(this);
         PlayLayer::resetLevel();
