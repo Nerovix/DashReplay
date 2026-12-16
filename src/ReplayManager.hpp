@@ -25,6 +25,25 @@ struct VerifySummary {
     uint32_t totalExpectedSteps = 0;
 };
 
+struct RenderQueueItem {
+    int32_t levelID = 0;
+    std::string levelName;
+    int32_t levelType = 0;       // static_cast<int32_t>(GJLevelType)
+    int32_t dailyID = 0;
+    bool isGauntlet = false;
+    std::string replayPath;
+    float durationSeconds = 0.0f;
+    uint32_t inputCount = 0;
+    uint8_t wasCBFActive = 0;
+    geode::Ref<GJGameLevel> cachedLevel;
+};
+
+struct QueueRunRecord {
+    std::string levelName;
+    bool success = false;
+    std::string detail;
+};
+
 class ReplayManager {
 public:
     static ReplayManager& get();
@@ -39,6 +58,18 @@ public:
     void requestRenderForLevel(GJGameLevel* level, ReplayData replay, LevelInfoLayer* levelInfo = nullptr);
     void requestVerifyForLevel(GJGameLevel* level, ReplayData replay, LevelInfoLayer* levelInfo = nullptr);
     void cancelActiveTask(PlayLayer* pl = nullptr);
+
+    // Persistent batch Render Queue (add completions as you play, export all in one click later)
+    std::vector<RenderQueueItem> const& renderQueue();
+    size_t renderQueueSize();
+    bool isLevelQueued(int32_t levelID, std::string const& levelName);
+    bool enqueueLevel(GJGameLevel* level, ReplayData const& replay);
+    bool dequeueLevel(int32_t levelID, std::string const& levelName);
+    void removeQueueAt(size_t index);
+    void clearRenderQueue();
+    bool isQueueRunning() const { return m_queueRunning; }
+    bool startRenderQueue(std::string& outError);
+    bool lastAttemptSavedCompletion() const { return m_lastAttemptSavedCompletion; }
 
     // Safe scene-transition-aware alert presentation
     void presentAlert(std::string title, std::string body);
@@ -98,6 +129,13 @@ private:
     void logDeathContext(PlayLayer* pl, char const* why);
     uint32_t firstPressStep() const;
     void savePracticeClipIfBetter(PlayLayer* pl);
+    void ensureQueueLoaded();
+    void saveQueueToDisk() const;
+    GJGameLevel* resolveLevelForQueueItem(RenderQueueItem const& item) const;
+    void popActiveQueueItem();
+    void startNextQueuedRender();
+    void tickQueueAdvance(float dt);
+    void finishRenderQueue(bool cancelledByUser);
 
     ManagerMode m_mode = ManagerMode::Recording;
     bool m_hasPendingTask = false;
@@ -171,6 +209,22 @@ private:
     std::string m_renderLevelName;
     // Pending alert to display cleanly after scene transitions finish
     std::optional<std::pair<std::string, std::string>> m_pendingAlert;
+
+    // Persistent batch Render Queue state
+    std::vector<RenderQueueItem> m_renderQueue;
+    bool m_queueLoaded = false;
+    bool m_queueRunning = false;
+    bool m_queueWaitingToLaunchNext = false;
+    bool m_queueItemDesyncAborted = false;
+    bool m_queueUserCancelled = false;
+    bool m_lastAttemptSavedCompletion = false;
+    float m_queueLaunchDelay = 0.0f;
+    uint64_t m_renderSessionId = 0;
+    size_t m_queueTotalAtStart = 0;
+    size_t m_queueProcessed = 0;
+    int32_t m_queueActiveLevelID = 0;
+    std::string m_queueActiveLevelName;
+    std::vector<QueueRunRecord> m_queueResults;
 };
 
 } // namespace dashreplay

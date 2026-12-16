@@ -8,7 +8,9 @@
 #include <ctime>
 #include <fstream>
 #include <limits>
+#include <matjson.hpp>
 #include <random>
+#include <sstream>
 
 using namespace geode::prelude;
 
@@ -51,6 +53,16 @@ bool isCleanZeroPercentAttempt(PlayLayer* pl) {
            !pl->m_isTestMode &&
            pl->m_startPosObject == nullptr &&
            pl->m_activatedCheckpoint == nullptr;
+}
+
+bool queueItemMatches(RenderQueueItem const& item, int32_t levelID, std::string const& levelName) {
+    if (item.levelID != levelID) return false;
+    if (levelID <= 0) return item.levelName == levelName;
+    return true;
+}
+
+std::filesystem::path getRenderQueueFilePath() {
+    return std::filesystem::path(Mod::get()->getSaveDir().c_str()) / "render_queue.json";
 }
 } // namespace
 
@@ -158,7 +170,11 @@ bool ReplayManager::matchesPendingLevel(GJGameLevel* level) const {
 }
 
 void ReplayManager::cancelActiveTask(PlayLayer* pl) {
-    if (OfflineRenderer::get().isRendering()) {
+    bool wasRendering = OfflineRenderer::get().isRendering();
+    if (m_queueRunning && m_mode == ManagerMode::Rendering) {
+        m_queueUserCancelled = true;
+    }
+    if (wasRendering) {
         OfflineRenderer::get().stop(true, m_desyncCorrections, m_maxDriftPx);
     } else {
         // Always ensure FMOD master group is unpaused and DSP detached even if renderer failed to start
@@ -173,6 +189,9 @@ void ReplayManager::cancelActiveTask(PlayLayer* pl) {
     m_postCompleteTime = 0.0;
     m_activeReplay.clear();
     m_stepIndex = 0;
+    if (m_queueRunning && !wasRendering) {
+        finishRenderQueue(true);
+    }
     (void)pl;
 }
 
@@ -211,6 +230,7 @@ void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
 
 void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
+    m_lastAttemptSavedCompletion = false;
 
     // If a render/verify task was queued for THIS level, activate it now!
     if (m_hasPendingTask) {
@@ -306,7 +326,57 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
                     cfg.fps);
                 cfg.outputPath = outDir / fileName;
 
-                bool started = OfflineRenderer::get().start(cfg, [this](RenderResult res) {
+                uint64_t sessionId = ++m_renderSessionId;
+                std::string levelNameCopy = m_renderLevelName;
+                m_queueItemDesyncAborted = false;
+                m_queueUserCancelled = false;
+
+                bool started = OfflineRenderer::get().start(cfg, [this, sessionId, levelNameCopy](RenderResult res) {
+                    if (sessionId != m_renderSessionId) {
+                        // Stale callback from a discarded warm-up retry attempt; ignore cleanly
+                        return;
+                    }
+
+                    if (m_queueRunning) {
+                        if (m_queueUserCancelled) {
+                            m_queueUserCancelled = false;
+                            finishRenderQueue(true);
+                            return;
+                        }
+                        if (m_queueItemDesyncAborted) {
+                            m_queueItemDesyncAborted = false;
+                            m_queueWaitingToLaunchNext = true;
+                            m_queueLaunchDelay = 0.35f;
+                            return;
+                        }
+                        if (res.success) {
+                            appendHistory("export", "success", fmt::format("\"frames\":{},\"secs\":{:.1f},\"drift\":{:.2f},\"corr\":{},\"queue\":1",
+                                res.framesRendered, res.elapsedSeconds, res.maxDriftPx, res.desyncCorrections));
+                            popActiveQueueItem();
+                            m_queueResults.push_back({
+                                levelNameCopy,
+                                true,
+                                fmt::format("{:.1f}s | {} corr", res.elapsedSeconds, res.desyncCorrections)
+                            });
+                            m_queueProcessed++;
+                            m_queueWaitingToLaunchNext = true;
+                            m_queueLaunchDelay = 0.35f;
+                            return;
+                        }
+                        if (res.cancelled && res.errorMessage.empty()) {
+                            finishRenderQueue(true);
+                            return;
+                        }
+                        std::string errMsg = res.errorMessage.empty() ? "Render failed" : res.errorMessage;
+                        appendHistory("export", "error", fmt::format("\"msg\":\"{}\",\"queue\":1", errMsg));
+                        popActiveQueueItem();
+                        m_queueResults.push_back({levelNameCopy, false, errMsg});
+                        m_queueProcessed++;
+                        m_queueWaitingToLaunchNext = true;
+                        m_queueLaunchDelay = 0.35f;
+                        return;
+                    }
+
                     if (res.cancelled && res.errorMessage.empty()) {
                         return;
                     }
@@ -337,9 +407,24 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
                 });
 
                 if (!started) {
-                    cancelActiveTask(pl);
-                    presentAlert("DashReplay Export", "<cr>Could not start offline renderer.</c>\nCheck export folder permissions or wait for any previous export to finish.");
-                    deferQuitPlayLayer(pl);
+                    if (m_queueRunning) {
+                        ++m_renderSessionId;
+                        popActiveQueueItem();
+                        m_queueResults.push_back({levelNameCopy, false, "Could not start offline renderer"});
+                        m_queueProcessed++;
+                        setCBFSoftDisabled(false);
+                        m_mode = ManagerMode::Recording;
+                        m_hasPendingTask = false;
+                        m_activeReplay.clear();
+                        m_stepIndex = 0;
+                        m_queueWaitingToLaunchNext = true;
+                        m_queueLaunchDelay = 0.35f;
+                        deferQuitPlayLayer(pl);
+                    } else {
+                        cancelActiveTask(pl);
+                        presentAlert("DashReplay Export", "<cr>Could not start offline renderer.</c>\nCheck export folder permissions or wait for any previous export to finish.");
+                        deferQuitPlayLayer(pl);
+                    }
                 }
             }
             return;
@@ -437,6 +522,7 @@ void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
             m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
             auto path = getCompletionReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
             if (saveReplayToFile(m_activeReplay, path)) {
+                m_lastAttemptSavedCompletion = true;
                 log::info("DashReplay: saved completion replay for '{}' ({} inputs, CBF={}, attempt={}, {} items, {} random activations, {} anchors)",
                     m_activeReplay.levelName,
                     m_activeReplay.inputs.size(),
@@ -448,6 +534,9 @@ void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
                 appendHistory("record", "completion", fmt::format("\"inputs\":{},\"cbf\":{},\"attempt\":{},\"items\":{},\"rand\":{}",
                     m_activeReplay.inputs.size(), m_activeReplay.wasCBFActive, m_activeReplay.attemptNumber,
                     m_activeReplay.itemCounts.size(), m_randomsReplayed));
+                if (Mod::get()->getSettingValue<bool>("auto-queue-completions")) {
+                    enqueueLevel(pl->m_level, m_activeReplay);
+                }
             }
         }
     } else if (m_mode == ManagerMode::Verifying) {
@@ -892,6 +981,7 @@ bool ReplayManager::tryWarmupRetry(PlayLayer* pl) {
 
     ManagerMode mode = m_mode;
     if (mode == ManagerMode::Rendering) {
+        ++m_renderSessionId; // Invalidate the discarded warmup's async onFinished callback
         OfflineRenderer::get().stop(true, 0, 0.0f); // discard partial video silently
     }
     m_pendingReplay = m_activeReplay;
@@ -985,6 +1075,9 @@ bool ReplayManager::handleSchedulerUpdate(float dt, std::function<void(float)> c
 
     auto* pl = PlayLayer::get();
     if (!pl) {
+        if (m_queueRunning && m_queueWaitingToLaunchNext) {
+            tickQueueAdvance(dt);
+        }
         // Guarantee pending alerts are delivered even when returning to LevelBrowserLayer / MenuLayer
         if (m_pendingAlert) {
             showPendingAlertIfReady();
@@ -1239,21 +1332,386 @@ void ReplayManager::finishRendering(PlayLayer* pl, bool diedEarly) {
             m_stepIndex, m_activeReplay.totalSteps, m_maxDriftPx, m_desyncCorrections,
             m_activeReplay.wasCBFActive, m_warmupRetries, m_restoreLog));
     }
+    uint32_t deathStep = m_stepIndex;
+    bool handledByQueue = false;
+    if (diedEarly && m_queueRunning) {
+        m_queueItemDesyncAborted = true;
+        popActiveQueueItem();
+        m_queueResults.push_back({
+            m_queueActiveLevelName,
+            false,
+            fmt::format("Desynced at step {}", deathStep)
+        });
+        m_queueProcessed++;
+        handledByQueue = true;
+    }
     OfflineRenderer::get().stop(diedEarly, m_desyncCorrections, m_maxDriftPx);
     setCBFSoftDisabled(false);
     m_mode = ManagerMode::Recording;
     m_renderHitComplete = false;
     m_wasPausedInReplay = false;
-    uint32_t deathStep = m_stepIndex;
     m_activeReplay.clear();
     m_stepIndex = 0;
-    if (diedEarly) {
+    if (diedEarly && !handledByQueue) {
         log::warn("DashReplay: offline render ended early at step {}", deathStep);
         presentAlert("DashReplay Export", fmt::format("<cr>Export aborted:</c>\nReplay desynced or was restarted at step {}.", deathStep));
     }
     if (pl) {
         deferQuitPlayLayer(pl);
     }
+}
+
+// ============================================================================
+// Persistent Batch Render Queue
+// ============================================================================
+
+void ReplayManager::ensureQueueLoaded() {
+    if (m_queueLoaded) return;
+    m_queueLoaded = true;
+    m_renderQueue.clear();
+
+    auto path = getRenderQueueFilePath();
+    std::ifstream in(path);
+    if (!in.is_open()) return;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+
+    auto parsed = matjson::parse(ss.str());
+    if (!parsed || !parsed.unwrap().isArray()) return;
+
+    auto const& arr = parsed.unwrap().asArray().unwrap();
+    for (auto const& v : arr) {
+        if (!v.isObject()) continue;
+        RenderQueueItem item;
+        item.levelID = static_cast<int32_t>(v["levelID"].asInt().unwrapOr(0));
+        item.levelName = v["levelName"].asString().unwrapOr("");
+        item.levelType = static_cast<int32_t>(v["levelType"].asInt().unwrapOr(0));
+        item.dailyID = static_cast<int32_t>(v["dailyID"].asInt().unwrapOr(0));
+        item.isGauntlet = v["isGauntlet"].asBool().unwrapOr(false);
+        item.replayPath = v["replayPath"].asString().unwrapOr("");
+        item.durationSeconds = static_cast<float>(v["durationSeconds"].asDouble().unwrapOr(0.0));
+        item.inputCount = static_cast<uint32_t>(v["inputCount"].asInt().unwrapOr(0));
+        item.wasCBFActive = static_cast<uint8_t>(v["wasCBFActive"].asInt().unwrapOr(0));
+
+        if (item.replayPath.empty()) {
+            item.replayPath = getCompletionReplayPath(item.levelID, item.levelName).string();
+        }
+        // Only keep items whose replay file still exists on disk
+        if (!item.levelName.empty() && std::filesystem::exists(item.replayPath)) {
+            m_renderQueue.push_back(std::move(item));
+        }
+    }
+}
+
+void ReplayManager::saveQueueToDisk() const {
+    auto path = getRenderQueueFilePath();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    matjson::Value arr = matjson::Value::array();
+    for (auto const& item : m_renderQueue) {
+        matjson::Value obj;
+        obj["levelID"] = item.levelID;
+        obj["levelName"] = item.levelName;
+        obj["levelType"] = item.levelType;
+        obj["dailyID"] = item.dailyID;
+        obj["isGauntlet"] = item.isGauntlet;
+        obj["replayPath"] = item.replayPath;
+        obj["durationSeconds"] = static_cast<double>(item.durationSeconds);
+        obj["inputCount"] = static_cast<int64_t>(item.inputCount);
+        obj["wasCBFActive"] = static_cast<int64_t>(item.wasCBFActive);
+        arr.push(std::move(obj));
+    }
+
+    auto tmpPath = path;
+    tmpPath += ".tmp";
+    std::ofstream out(tmpPath, std::ios::trunc);
+    if (!out.is_open()) return;
+    out << arr.dump(2);
+    out.flush();
+    bool ok = out.good();
+    out.close();
+    if (!ok) {
+        std::filesystem::remove(tmpPath, ec);
+        return;
+    }
+    std::filesystem::rename(tmpPath, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmpPath, path, ec);
+    }
+}
+
+std::vector<RenderQueueItem> const& ReplayManager::renderQueue() {
+    ensureQueueLoaded();
+    return m_renderQueue;
+}
+
+size_t ReplayManager::renderQueueSize() {
+    ensureQueueLoaded();
+    return m_renderQueue.size();
+}
+
+bool ReplayManager::isLevelQueued(int32_t levelID, std::string const& levelName) {
+    ensureQueueLoaded();
+    for (auto const& item : m_renderQueue) {
+        if (queueItemMatches(item, levelID, levelName)) return true;
+    }
+    return false;
+}
+
+bool ReplayManager::enqueueLevel(GJGameLevel* level, ReplayData const& replay) {
+    ensureQueueLoaded();
+    int32_t lid = level ? level->m_levelID.value() : replay.levelID;
+    std::string lname = (level && !std::string(level->m_levelName).empty())
+        ? std::string(level->m_levelName)
+        : replay.levelName;
+    auto path = getCompletionReplayPath(lid, lname);
+    if (!std::filesystem::exists(path)) {
+        return false;
+    }
+
+    RenderQueueItem entry;
+    entry.levelID = lid;
+    entry.levelName = lname;
+    entry.levelType = level ? static_cast<int32_t>(level->m_levelType) : static_cast<int32_t>(GJLevelType::Saved);
+    entry.dailyID = level ? level->m_dailyID.value() : 0;
+    entry.isGauntlet = level ? level->m_gauntletLevel : false;
+    entry.replayPath = path.string();
+    entry.durationSeconds = replay.durationSeconds;
+    entry.inputCount = static_cast<uint32_t>(replay.inputs.size());
+    entry.wasCBFActive = replay.wasCBFActive;
+    entry.cachedLevel = level;
+
+    for (auto& existing : m_renderQueue) {
+        if (queueItemMatches(existing, lid, lname)) {
+            existing = std::move(entry);
+            saveQueueToDisk();
+            log::info("DashReplay: updated '{}' in render queue ({} total)", lname, m_renderQueue.size());
+            return true;
+        }
+    }
+
+    m_renderQueue.push_back(std::move(entry));
+    saveQueueToDisk();
+    log::info("DashReplay: added '{}' to render queue ({} total)", lname, m_renderQueue.size());
+    return true;
+}
+
+bool ReplayManager::dequeueLevel(int32_t levelID, std::string const& levelName) {
+    ensureQueueLoaded();
+    auto it = std::find_if(m_renderQueue.begin(), m_renderQueue.end(), [&](RenderQueueItem const& item) {
+        return queueItemMatches(item, levelID, levelName);
+    });
+    if (it == m_renderQueue.end()) return false;
+    m_renderQueue.erase(it);
+    saveQueueToDisk();
+    return true;
+}
+
+void ReplayManager::removeQueueAt(size_t index) {
+    ensureQueueLoaded();
+    if (index >= m_renderQueue.size()) return;
+    m_renderQueue.erase(m_renderQueue.begin() + static_cast<ptrdiff_t>(index));
+    saveQueueToDisk();
+}
+
+void ReplayManager::clearRenderQueue() {
+    ensureQueueLoaded();
+    m_renderQueue.clear();
+    saveQueueToDisk();
+}
+
+GJGameLevel* ReplayManager::resolveLevelForQueueItem(RenderQueueItem const& item) const {
+    if (item.cachedLevel && !std::string(item.cachedLevel->m_levelString).empty()) {
+        return item.cachedLevel.data();
+    }
+
+    auto* glm = GameLevelManager::sharedState();
+    if (item.levelID > 0 && glm) {
+        if (item.levelType == static_cast<int32_t>(GJLevelType::Main)) {
+            if (auto* mainLvl = glm->getMainLevel(item.levelID, false)) {
+                if (!std::string(mainLvl->m_levelString).empty()) return mainLvl;
+            }
+        }
+        if (auto* saved = glm->getSavedLevel(item.levelID)) {
+            if (!std::string(saved->m_levelString).empty()) return saved;
+        }
+        auto findInDict = [&](CCDictionary* dict) -> GJGameLevel* {
+            if (!dict) return nullptr;
+            for (auto [key, obj] : CCDictionaryExt<std::string_view, CCObject*>(dict)) {
+                (void)key;
+                if (auto* lvl = typeinfo_cast<GJGameLevel*>(obj)) {
+                    if (lvl->m_levelID.value() == item.levelID && !std::string(lvl->m_levelString).empty()) {
+                        return lvl;
+                    }
+                }
+            }
+            return nullptr;
+        };
+        if (auto* l = findInDict(glm->m_onlineLevels)) return l;
+        if (auto* l = findInDict(glm->m_dailyLevels)) return l;
+        if (auto* l = findInDict(glm->m_gauntletLevels)) return l;
+        if (auto* mainLvl = glm->getMainLevel(item.levelID, false)) {
+            if (!std::string(mainLvl->m_levelString).empty()) return mainLvl;
+        }
+    }
+
+    if (item.levelID <= 0) {
+        if (auto* llm = LocalLevelManager::sharedState(); llm && llm->m_localLevels) {
+            for (auto* lvl : CCArrayExt<GJGameLevel*>(llm->m_localLevels)) {
+                if (lvl && std::string(lvl->m_levelName) == item.levelName && !std::string(lvl->m_levelString).empty()) {
+                    return lvl;
+                }
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+void ReplayManager::popActiveQueueItem() {
+    auto it = std::find_if(m_renderQueue.begin(), m_renderQueue.end(), [&](RenderQueueItem const& item) {
+        return queueItemMatches(item, m_queueActiveLevelID, m_queueActiveLevelName);
+    });
+    if (it != m_renderQueue.end()) {
+        m_renderQueue.erase(it);
+        saveQueueToDisk();
+    }
+}
+
+bool ReplayManager::startRenderQueue(std::string& outError) {
+    ensureQueueLoaded();
+    if (m_queueRunning) {
+        outError = "Render queue is already running.";
+        return false;
+    }
+    if (OfflineRenderer::get().isBusy() || m_hasPendingTask || isReplaying()) {
+        outError = "Another export is currently active or finalizing.\nPlease wait a few seconds and try again.";
+        return false;
+    }
+    if (m_renderQueue.empty()) {
+        outError = "Render queue is empty.\nBeat a level and click '+ Queue' first!";
+        return false;
+    }
+    if (!OfflineRenderer::checkOutputDirWritable(resolveOutputDir(), outError)) {
+        return false;
+    }
+
+    m_queueRunning = true;
+    m_queueWaitingToLaunchNext = false;
+    m_queueItemDesyncAborted = false;
+    m_queueUserCancelled = false;
+    m_queueLaunchDelay = 0.0f;
+    m_queueTotalAtStart = m_renderQueue.size();
+    m_queueProcessed = 0;
+    m_queueResults.clear();
+    m_pendingAlert.reset();
+
+    log::info("DashReplay: starting Render Queue batch ({} levels)", m_queueTotalAtStart);
+    startNextQueuedRender();
+    return true;
+}
+
+void ReplayManager::startNextQueuedRender() {
+    if (!m_queueRunning) return;
+
+    while (!m_renderQueue.empty()) {
+        RenderQueueItem item = m_renderQueue.front();
+        m_queueActiveLevelID = item.levelID;
+        m_queueActiveLevelName = item.levelName;
+
+        auto replay = loadReplayFromFile(item.replayPath);
+        if (!replay) {
+            log::warn("DashReplay: queue skipping '{}' — replay file missing or unreadable", item.levelName);
+            m_queueResults.push_back({item.levelName, false, "Replay file missing"});
+            m_queueProcessed++;
+            m_renderQueue.erase(m_renderQueue.begin());
+            saveQueueToDisk();
+            continue;
+        }
+
+        GJGameLevel* level = resolveLevelForQueueItem(item);
+        if (!level || std::string(level->m_levelString).empty()) {
+            log::warn("DashReplay: queue skipping '{}' (id={}) — level data not cached locally", item.levelName, item.levelID);
+            m_queueResults.push_back({item.levelName, false, "Level not downloaded locally"});
+            m_queueProcessed++;
+            m_renderQueue.erase(m_renderQueue.begin());
+            saveQueueToDisk();
+            continue;
+        }
+
+        log::info("DashReplay: queue launching {}/{} '{}'",
+            m_queueProcessed + 1, m_queueTotalAtStart, item.levelName);
+        m_queueItemDesyncAborted = false;
+        m_queueUserCancelled = false;
+        requestRenderForLevel(level, std::move(*replay), nullptr);
+        return;
+    }
+
+    finishRenderQueue(false);
+}
+
+void ReplayManager::tickQueueAdvance(float dt) {
+    if (!m_queueRunning || !m_queueWaitingToLaunchNext) return;
+    if (PlayLayer::get() != nullptr) return;
+    if (OfflineRenderer::get().isBusy() || m_hasPendingTask) return;
+
+    auto* dir = CCDirector::sharedDirector();
+    auto* running = dir ? dir->getRunningScene() : nullptr;
+    if (!running || typeinfo_cast<CCTransitionScene*>(running) != nullptr) return;
+
+    m_queueLaunchDelay -= std::clamp(dt, 0.0f, 0.1f);
+    if (m_queueLaunchDelay > 0.0f) return;
+
+    m_queueWaitingToLaunchNext = false;
+    startNextQueuedRender();
+}
+
+void ReplayManager::finishRenderQueue(bool cancelledByUser) {
+    m_queueRunning = false;
+    m_queueWaitingToLaunchNext = false;
+    m_queueItemDesyncAborted = false;
+    m_queueUserCancelled = false;
+
+    size_t okCount = 0;
+    size_t failCount = 0;
+    for (auto const& r : m_queueResults) {
+        if (r.success) okCount++;
+        else failCount++;
+    }
+
+    std::string header;
+    if (cancelledByUser) {
+        header = fmt::format("<cy>Render Queue stopped by user</c> ({} exported, {} remaining in queue)",
+            okCount, m_renderQueue.size());
+    } else if (failCount == 0) {
+        header = fmt::format("<cg>Render Queue complete! All {} videos exported!</c>", okCount);
+    } else {
+        header = fmt::format("<cy>Render Queue finished:</c> <cg>{} succeeded</c>, <cr>{} failed</c>",
+            okCount, failCount);
+    }
+
+    std::string lines;
+    constexpr size_t kMaxShown = 10;
+    for (size_t i = 0; i < m_queueResults.size() && i < kMaxShown; ++i) {
+        auto const& r = m_queueResults[i];
+        lines += fmt::format("\n{} <cl>{}</c> ({})",
+            r.success ? "<cg>[OK]</c>" : "<cr>[FAIL]</c>",
+            r.levelName,
+            r.detail);
+    }
+    if (m_queueResults.size() > kMaxShown) {
+        lines += fmt::format("\n... and {} more", m_queueResults.size() - kMaxShown);
+    }
+    if (okCount > 0) {
+        lines += fmt::format("\n\nFolder: <cl>{}</c>", resolveOutputDir().string());
+    }
+
+    log::info("DashReplay: Render Queue finished (cancelled={}, ok={}, fail={}, remaining={})",
+        cancelledByUser, okCount, failCount, m_renderQueue.size());
+    presentAlert("DashReplay Render Queue", header + lines);
 }
 
 void ReplayManager::appendDriftLog(std::string const& line) {
