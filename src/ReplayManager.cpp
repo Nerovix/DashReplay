@@ -47,12 +47,44 @@ void deferQuitPlayLayer(PlayLayer* pl) {
     });
 }
 
+bool isPlatformerLevel(PlayLayer* pl) {
+    return pl && pl->m_level && pl->m_level->isPlatformer();
+}
+
+bool hasActivePlatformerCheckpoint(PlayLayer* pl) {
+    return isPlatformerLevel(pl) &&
+           !pl->m_isPracticeMode &&
+           pl->m_checkpointArray &&
+           pl->m_checkpointArray->count() > 0;
+}
+
 bool isCleanZeroPercentAttempt(PlayLayer* pl) {
     if (!pl) return false;
+    if (isPlatformerLevel(pl)) {
+        return !pl->m_isPracticeMode &&
+               !pl->m_isTestMode &&
+               pl->m_startPosObject == nullptr;
+    }
     return !pl->m_isPracticeMode &&
            !pl->m_isTestMode &&
            pl->m_startPosObject == nullptr &&
            pl->m_activatedCheckpoint == nullptr;
+}
+
+uint64_t generateFreshSeed() {
+    std::random_device rd;
+    uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    if (seed == 0) seed = 0x9E3779B97F4A7C15ULL;
+    return seed;
+}
+
+uint64_t fnv1a64(std::string const& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 bool queueItemMatches(RenderQueueItem const& item, int32_t levelID, std::string const& levelName) {
@@ -116,9 +148,13 @@ void ReplayManager::requestRenderForLevel(GJGameLevel* level, ReplayData replay,
     m_restoreAttemptState = true;
     m_pendingAlert.reset();
 
+    // If a Platformer level currently has an active plat save, calling LevelInfoLayer::onPlay
+    // triggers GD's "Resume / Restart?" popup instead of entering PlayLayer directly.
+    bool hasPlatSave = level->isPlatformer() && !std::string(level->m_platformerSave).empty();
+
     if (auto* pl = PlayLayer::get()) {
         pl->resetLevelFromStart();
-    } else if (levelInfo) {
+    } else if (levelInfo && !hasPlatSave) {
         levelInfo->onPlay(nullptr);
     } else {
         auto* scene = PlayLayer::scene(level, false);
@@ -135,14 +171,22 @@ void ReplayManager::requestVerifyForLevel(GJGameLevel* level, ReplayData replay,
     m_restoreAttemptState = true;
     m_pendingAlert.reset();
 
+    bool hasPlatSave = level->isPlatformer() && !std::string(level->m_platformerSave).empty();
+
     if (auto* pl = PlayLayer::get()) {
         pl->resetLevelFromStart();
-    } else if (levelInfo) {
+    } else if (levelInfo && !hasPlatSave) {
         levelInfo->onPlay(nullptr);
     } else {
         auto* scene = PlayLayer::scene(level, false);
         CCDirector::sharedDirector()->replaceScene(CCTransitionFade::create(0.3f, scene));
     }
+}
+
+bool ReplayManager::shouldSkipPersistentCheckpointLoad(PlayLayer* pl) const {
+    if (!pl || !pl->m_level) return false;
+    if (isReplaying()) return true;
+    return m_hasPendingTask && matchesPendingLevel(pl->m_level);
 }
 
 void ReplayManager::presentAlert(std::string title, std::string body) {
@@ -208,6 +252,8 @@ void ReplayManager::cancelActiveTask(PlayLayer* pl) {
 
 void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
+    if (m_inSilentCheckpointSync) return;
+
     if (m_hasPendingTask && !matchesPendingLevel(pl->m_level)) {
         // Discard stale pending task from a different level (and never leave queue stuck running!)
         log::warn("DashReplay: pending replay for '{}' (id={}) did not match opened level '{}' (id={}); clearing task",
@@ -218,9 +264,9 @@ void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
             finishRenderQueue(true);
         }
     }
-    m_randActivations.clear();
 
     if (m_hasPendingTask) {
+        m_randActivations.clear();
         // Replay: reuse the exact recorded attempt seed so per-trigger RNG matches 1:1
         m_attemptSeed = m_pendingReplay.rngSeed;
         m_perTriggerRng = (m_pendingReplay.flags & kReplayFlagPerTriggerRng) != 0;
@@ -236,17 +282,24 @@ void ReplayManager::onPlayLayerBeforeReset(PlayLayer* pl) {
     }
 
     if (m_mode == ManagerMode::Recording) {
-        // Live play: fresh random seed for the upcoming attempt (also drives per-trigger RNG)
-        std::random_device rd;
-        uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-        if (seed == 0) seed = 0x9E3779B97F4A7C15ULL;
-        m_attemptSeed = seed;
+        if (hasActivePlatformerCheckpoint(pl) && m_platMark.valid && m_platMark.fromOrigin) {
+            // Platformer checkpoint respawn: keep watermarked random-trigger activation counts
+            // and mint a fresh deterministic RNG seed for the winning segment after this checkpoint.
+            m_randActivations = m_platMark.randActivations;
+            m_attemptSeed = generateFreshSeed();
+            m_perTriggerRng = true;
+            return;
+        }
+        // Live play fresh start: fresh random seed for the upcoming attempt (also drives per-trigger RNG)
+        m_randActivations.clear();
+        m_attemptSeed = generateFreshSeed();
         m_perTriggerRng = true;
     }
 }
 
 void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
+    if (m_inSilentCheckpointSync) return;
     m_lastAttemptSavedCompletion = false;
 
     // If a render/verify task was queued for THIS level, activate it now!
@@ -257,14 +310,17 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
             m_hasPendingTask = false;
             m_mode = m_pendingMode;
             m_activeReplay = std::move(m_pendingReplay);
+            m_platMark = {};
             m_stepIndex = 0;
             m_stepAccumDt = 0.0f;
             m_inputCursor = 0;
             m_randomCursor = 0;
             m_anchorCursor = 0;
             m_stepScaleCursor = 0;
+            m_spliceCursor = 0;
             m_inVanillaHalfTick = false;
             m_hadInputThisStep = false;
+            m_inSilentCheckpointSync = false;
             m_deathStep = 0;
             m_useSubstepReplay = (m_activeReplay.wasCBFActive != 0);
             if (!m_useSubstepReplay && (m_activeReplay.flags & kReplayFlagTrueSubstepPos)) {
@@ -308,11 +364,12 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
             // Force-disable vanilla click-between-steps so only recorded inputs drive sub-steps
             pl->m_clickBetweenSteps = false;
 
-            log::info("DashReplay: {} '{}' (CBF={}, inputs={}, v2state={}, perTriggerRng={}, attempt={}, {})",
+            log::info("DashReplay: {} '{}' (CBF={}, inputs={}, splices={}, v2state={}, perTriggerRng={}, attempt={}, {})",
                 m_mode == ManagerMode::Rendering ? "export" : "dry-run",
                 m_activeReplay.levelName,
                 m_activeReplay.wasCBFActive,
                 m_activeReplay.inputs.size(),
+                m_activeReplay.checkpoints.size(),
                 (m_activeReplay.flags & kReplayFlagHasAttemptState) ? 1 : 0,
                 m_perTriggerRng ? 1 : 0,
                 pl->m_attempts,
@@ -464,18 +521,50 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
         return;
     }
 
-    // Standard live gameplay: save previous clean Normal 0%-start attempt >= 8% as Dry-Run clip
+    // Platformer Normal Mode checkpoint respawn: roll back to the active checkpoint watermark,
+    // discarding all failed attempts since that checkpoint while keeping earlier segments intact!
+    if (hasActivePlatformerCheckpoint(pl)) {
+        CheckpointObject* cp = pl->getLastCheckpoint();
+        if (cp &&
+            m_platMark.valid &&
+            m_platMark.fromOrigin &&
+            m_activeReplay.levelID == pl->m_level->m_levelID.value() &&
+            m_platMark.checkpointUID == cp->m_uniqueID) {
+            applyPlatformerCheckpointRollback(pl, cp);
+            return;
+        }
+        // Active checkpoint has no verified 0%-origin history (e.g. a legacy plat save from before
+        // DashReplay v1.6.0): do not save a half-replay as a full completion.
+        log::warn("DashReplay: platformer respawn at cp uid={} has no 0%-origin watermark (valid={}, fromOrigin={}, markUid={}); recording paused for this run",
+            cp ? cp->m_uniqueID : 0, m_platMark.valid, m_platMark.fromOrigin, m_platMark.checkpointUID);
+        m_platMark = {};
+        m_platMark.fromOrigin = false;
+        m_activeReplay.clear();
+        m_activeReplay.isPractice = 1;
+        m_stepIndex = 0;
+        m_deathStep = 0;
+        return;
+    }
+
+    // Standard live gameplay fresh start from 0%: save previous attempt as Dry-Run clip if better
     savePracticeClipIfBetter(pl);
 
     m_activeReplay.clear();
+    m_platMark = {};
     m_activeReplay.levelID = pl->m_level->m_levelID.value();
     m_activeReplay.levelName = pl->m_level->m_levelName;
     if (auto* am = GJAccountManager::sharedState()) {
         m_activeReplay.author = am->m_username;
     }
     m_activeReplay.tps = 240.0f;
-    m_activeReplay.isPractice = isCleanZeroPercentAttempt(pl) ? 0 : 1;
+    bool cleanStart = isCleanZeroPercentAttempt(pl);
+    m_activeReplay.isPractice = cleanStart ? 0 : 1;
     m_activeReplay.recordedAtUnix = static_cast<int64_t>(std::time(nullptr));
+
+    if (isPlatformerLevel(pl)) {
+        m_activeReplay.flags |= kReplayFlagPlatformer;
+        m_platMark.fromOrigin = cleanStart;
+    }
 
     if (auto* cbf = Loader::get()->getLoadedMod("syzzi.click_between_frames")) {
         m_activeReplay.wasCBFActive = cbf->getSettingValue<bool>("soft-toggle") ? 0 : 1;
@@ -483,8 +572,7 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
 
     // Deterministic attempt seed (generated in onPlayLayerBeforeReset) + level-state snapshot
     if (m_attemptSeed == 0) {
-        std::random_device rd;
-        m_attemptSeed = ((static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd())) | 1ULL;
+        m_attemptSeed = generateFreshSeed();
         m_perTriggerRng = true;
     }
     GameToolbox::fast_srand(m_attemptSeed);
@@ -500,17 +588,430 @@ void ReplayManager::onPlayLayerReset(PlayLayer* pl) {
     m_deathStep = 0;
 }
 
+void ReplayManager::recordCurrentlyHeldButtonsAfterRespawn(PlayLayer* pl, uint32_t targetStep) {
+    if (!pl) return;
+    auto emitHeld = [&](PlayerObject* p, bool isP1) {
+        if (!p) return;
+        bool held[4] = {false, false, false, false};
+        for (int btn = 1; btn <= 3; ++btn) {
+            auto it = p->m_holdingButtons.find(btn);
+            if (it != p->m_holdingButtons.end() && it->second) {
+                held[btn] = true;
+            }
+        }
+        if (p->m_holdingLeft) held[2] = true;
+        if (p->m_holdingRight) held[3] = true;
+        for (int btn = 1; btn <= 3; ++btn) {
+            if (held[btn]) {
+                InputEvent ev;
+                ev.step = targetStep;
+                ev.subFrac = 0.0f;
+                ev.button = static_cast<uint8_t>(btn);
+                ev.down = 1;
+                ev.isPlayer1 = isP1 ? 1 : 0;
+                m_activeReplay.inputs.push_back(ev);
+            }
+        }
+    };
+    emitHeld(pl->m_player1, true);
+    if (pl->m_gameState.m_isDualMode) {
+        emitHeld(pl->m_player2, false);
+    }
+}
+
+void ReplayManager::applyPlatformerCheckpointRollback(PlayLayer* pl, CheckpointObject* cp) {
+    if (!pl || !cp || !m_platMark.valid) return;
+
+    // Discard all inputs / randoms / anchors / stepScales from the failed attempt after this CP
+    if (m_activeReplay.inputs.size() > m_platMark.inputCount) {
+        m_activeReplay.inputs.resize(m_platMark.inputCount);
+    }
+    if (m_activeReplay.randoms.size() > m_platMark.randomCount) {
+        m_activeReplay.randoms.resize(m_platMark.randomCount);
+    }
+    if (m_activeReplay.anchors.size() > m_platMark.anchorCount) {
+        m_activeReplay.anchors.resize(m_platMark.anchorCount);
+    }
+    if (m_activeReplay.stepScales.size() > m_platMark.stepScaleCount) {
+        m_activeReplay.stepScales.resize(m_platMark.stepScaleCount);
+    }
+    if (m_activeReplay.checkpoints.size() > m_platMark.spliceCount) {
+        m_activeReplay.checkpoints.resize(m_platMark.spliceCount);
+    }
+
+    if (m_attemptSeed == 0) {
+        m_attemptSeed = generateFreshSeed();
+    }
+    GameToolbox::fast_srand(m_attemptSeed);
+
+    CheckpointSpliceEvent ev;
+    ev.step = m_platMark.step;
+    ev.checkpointUID = cp->m_uniqueID;
+    ev.segmentSeed = m_attemptSeed;
+    m_activeReplay.checkpoints.push_back(ev);
+
+    m_platMark.respawnedHere = true;
+    m_platMark.activeSegmentSeed = m_attemptSeed;
+    m_randActivations = m_platMark.randActivations;
+
+    m_stepIndex = m_platMark.step;
+    m_stepAccumDt = 0.0f;
+    m_inVanillaHalfTick = false;
+    m_hadInputThisStep = false;
+    m_deathStep = 0;
+
+    // If GD itself re-engaged a held button inside loadFromCheckpoint(), capture it cleanly on tick step+1
+    recordCurrentlyHeldButtonsAfterRespawn(pl, m_stepIndex + 1);
+
+    log::info("DashReplay: platformer rolled back to CP uid={} at step {} (kept {} inputs, {} splices)",
+        cp->m_uniqueID, m_stepIndex, m_activeReplay.inputs.size(), m_activeReplay.checkpoints.size());
+}
+
+void ReplayManager::performSilentCheckpointSync(PlayLayer* pl, CheckpointSpliceEvent const& sp) {
+    if (!pl) return;
+    int savedAttempts = pl->m_attempts;
+    m_spliceCursor++;
+
+    // Set the post-checkpoint RNG seed BEFORE pl->resetLevel() so any random trigger fired
+    // during checkpoint respawn (respawnID / Event #64) uses the exact same seed as live play.
+    m_attemptSeed = (sp.segmentSeed != 0) ? sp.segmentSeed : m_activeReplay.rngSeed;
+    GameToolbox::fast_srand(m_attemptSeed);
+
+    bool prevSync = m_inSilentCheckpointSync;
+    m_inSilentCheckpointSync = true;
+    pl->resetLevel();
+    m_inSilentCheckpointSync = prevSync;
+
+    pl->m_attempts = savedAttempts;
+    if (pl->m_attemptLabel) {
+        pl->m_attemptLabel->setVisible(false);
+    }
+
+    GameToolbox::fast_srand(m_attemptSeed);
+    pl->m_clickBetweenSteps = false;
+
+    if (m_mode == ManagerMode::Rendering) {
+        DSPRecorder::get().ensurePaused();
+    }
+
+    // Align step clock and cursors strictly to the checkpoint boundary (post-splice events start at sp.step + 1)
+    m_stepIndex = sp.step;
+    m_stepAccumDt = 0.0f;
+    m_cbfMidStep = false;
+    m_cbfP1Split = false;
+    m_cbfP2Split = false;
+    m_cbfP2Handled = false;
+    std::memset(m_heldButtons, 0, sizeof(m_heldButtons));
+
+    while (m_inputCursor < m_activeReplay.inputs.size() && m_activeReplay.inputs[m_inputCursor].step <= sp.step) {
+        m_inputCursor++;
+    }
+    while (m_randomCursor < m_activeReplay.randoms.size() && m_activeReplay.randoms[m_randomCursor].step <= sp.step) {
+        m_randomCursor++;
+    }
+    while (m_anchorCursor < m_activeReplay.anchors.size() && m_activeReplay.anchors[m_anchorCursor].step <= sp.step) {
+        m_anchorCursor++;
+    }
+    while (m_stepScaleCursor < m_activeReplay.stepScales.size() && m_activeReplay.stepScales[m_stepScaleCursor].step <= sp.step) {
+        m_stepScaleCursor++;
+    }
+
+    log::info("DashReplay: silent platformer checkpoint sync #{}/{} at step {} (uid={})",
+        m_spliceCursor, m_activeReplay.checkpoints.size(), sp.step, sp.checkpointUID);
+}
+
+void ReplayManager::onPlayLayerProcessCheckpoints(PlayLayer* pl, CheckpointObject* prevCP, CheckpointGameObject* activating) {
+    if (!pl || !pl->m_level || !isPlatformerLevel(pl)) return;
+
+    if (m_mode == ManagerMode::Recording) {
+        if (pl->m_isPracticeMode || pl->m_isTestMode || !m_platMark.fromOrigin || m_deathStep > 0) return;
+        CheckpointObject* newCP = pl->getLastCheckpoint();
+        if (activating != nullptr && newCP && newCP != prevCP) {
+            m_platMark.valid = true;
+            m_platMark.step = m_stepIndex;
+            m_platMark.checkpointUID = newCP->m_uniqueID;
+            m_platMark.inputCount = m_activeReplay.inputs.size();
+            m_platMark.randomCount = m_activeReplay.randoms.size();
+            m_platMark.anchorCount = m_activeReplay.anchors.size();
+            m_platMark.stepScaleCount = m_activeReplay.stepScales.size();
+            m_platMark.spliceCount = m_activeReplay.checkpoints.size();
+            m_platMark.respawnedHere = false;
+            m_platMark.activeSegmentSeed = m_attemptSeed;
+            m_platMark.randActivations = m_randActivations;
+
+            log::info("DashReplay: platformer CP watermark at step {} (uid={}, inputs={}, committedSplices={})",
+                m_platMark.step, m_platMark.checkpointUID, m_platMark.inputCount, m_platMark.spliceCount);
+        }
+        return;
+    }
+
+    if (isReplaying() && !m_inSilentCheckpointSync && m_spliceCursor < m_activeReplay.checkpoints.size()) {
+        auto const& sp = m_activeReplay.checkpoints[m_spliceCursor];
+        CheckpointObject* curCP = pl->getLastCheckpoint();
+        int64_t stepDiff = std::abs(static_cast<int64_t>(m_stepIndex) - static_cast<int64_t>(sp.step));
+        bool uidMatches = curCP && (sp.checkpointUID == 0 || curCP->m_uniqueID == sp.checkpointUID);
+        bool freshMatch = uidMatches && (curCP != prevCP) && stepDiff <= 48;
+        bool exactStepFallback = uidMatches && (m_stepIndex == sp.step);
+        if (freshMatch || exactStepFallback) {
+            performSilentCheckpointSync(pl, sp);
+        }
+    }
+}
+
+void ReplayManager::onPlayLayerResetFromStart(PlayLayer* pl) {
+    if (m_mode != ManagerMode::Recording) return;
+    if (pl && pl->m_level && isPlatformerLevel(pl)) {
+        // Save best stitched progress as Dry-Run clip before clearing; draft deletion is handled
+        // in onPlayLayerWritePersistentSave() once GD clears m_platformerSave.
+        savePracticeClipIfBetter(pl);
+        m_platMark = {};
+    }
+}
+
+void ReplayManager::savePlatformerDraft(PlayLayer* pl) {
+    if (!pl || !pl->m_level || !isPlatformerLevel(pl)) return;
+    int32_t lid = pl->m_level->m_levelID.value();
+    std::string lname = pl->m_level->m_levelName;
+    std::string platSave = pl->m_level->m_platformerSave;
+
+    if (platSave.empty()) {
+        deletePlatformerDraft(lid, lname);
+        return;
+    }
+    if (m_mode != ManagerMode::Recording || pl->m_isPracticeMode || pl->m_isTestMode ||
+        !m_platMark.valid || !m_platMark.fromOrigin || m_activeReplay.levelID != lid) {
+        return;
+    }
+
+    // Save a clean stitched draft truncated strictly to the saved checkpoint watermark
+    // (dropping any post-checkpoint wandering/retries).
+    ReplayData draft = m_activeReplay;
+    if (draft.inputs.size() > m_platMark.inputCount) draft.inputs.resize(m_platMark.inputCount);
+    if (draft.randoms.size() > m_platMark.randomCount) draft.randoms.resize(m_platMark.randomCount);
+    if (draft.anchors.size() > m_platMark.anchorCount) draft.anchors.resize(m_platMark.anchorCount);
+    if (draft.stepScales.size() > m_platMark.stepScaleCount) draft.stepScales.resize(m_platMark.stepScaleCount);
+    if (draft.checkpoints.size() > m_platMark.spliceCount) draft.checkpoints.resize(m_platMark.spliceCount);
+    draft.totalSteps = m_platMark.step;
+    draft.durationSeconds = static_cast<float>(m_platMark.step) / 240.0f;
+    draft.isCompleted = 0;
+    draft.isPractice = 0;
+    draft.flags |= kReplayFlagPlatformer;
+
+    auto drpPath = getPlatformerDraftPath(lid, lname);
+    if (!saveReplayToFile(draft, drpPath)) return;
+
+    matjson::Value meta;
+    meta["levelID"] = lid;
+    meta["levelName"] = lname;
+    meta["checkpointUID"] = m_platMark.checkpointUID;
+    meta["step"] = static_cast<int64_t>(m_platMark.step);
+    meta["platformerSaveHash"] = fmt::format("{:016x}", fnv1a64(platSave));
+    matjson::Value randArr = matjson::Value::array();
+    for (auto const& [k, v] : m_platMark.randActivations) {
+        matjson::Value pair = matjson::Value::array();
+        pair.push(fmt::format("{:016x}", k));
+        pair.push(static_cast<int64_t>(v));
+        randArr.push(std::move(pair));
+    }
+    meta["randActivations"] = std::move(randArr);
+
+    auto metaPath = getPlatformerDraftMetaPath(lid, lname);
+    auto tmpPath = metaPath;
+    tmpPath += ".tmp";
+    std::error_code ec;
+    std::ofstream out(tmpPath, std::ios::trunc);
+    if (out.is_open()) {
+        out << meta.dump(0);
+        out.flush();
+        bool ok = out.good();
+        out.close();
+        if (ok) {
+            std::filesystem::rename(tmpPath, metaPath, ec);
+            if (ec) {
+                std::filesystem::remove(metaPath, ec);
+                ec.clear();
+                std::filesystem::rename(tmpPath, metaPath, ec);
+            }
+        } else {
+            std::filesystem::remove(tmpPath, ec);
+        }
+    }
+
+    log::info("DashReplay: saved plat-save draft for '{}' at step {} (uid={}, inputs={}, splices={})",
+        lname, m_platMark.step, m_platMark.checkpointUID, draft.inputs.size(), draft.checkpoints.size());
+}
+
+void ReplayManager::deletePlatformerDraft(int32_t levelID, std::string const& levelName) const {
+    std::error_code ec;
+    std::filesystem::remove(getPlatformerDraftPath(levelID, levelName), ec);
+    ec.clear();
+    std::filesystem::remove(getPlatformerDraftMetaPath(levelID, levelName), ec);
+}
+
+void ReplayManager::onPlayLayerWritePersistentSave(PlayLayer* pl) {
+    if (!pl || !pl->m_level || m_mode != ManagerMode::Recording) return;
+    savePlatformerDraft(pl);
+}
+
+void ReplayManager::onPlayLayerBeforeLoadPersistentCheckpoint(PlayLayer* pl, std::string const& save) {
+    if (!pl || !pl->m_level || m_mode != ManagerMode::Recording) return;
+    m_platMark = {};
+    m_platMark.fromOrigin = false;
+
+    int32_t lid = pl->m_level->m_levelID.value();
+    std::string lname = pl->m_level->m_levelName;
+    auto metaPath = getPlatformerDraftMetaPath(lid, lname);
+    auto drpPath = getPlatformerDraftPath(lid, lname);
+
+    std::ifstream in(metaPath);
+    if (!in.is_open()) return;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    auto parsed = matjson::parse(ss.str());
+    if (!parsed || !parsed.unwrap().isObject()) return;
+    auto const& v = parsed.unwrap();
+
+    int32_t metaLid = static_cast<int32_t>(v["levelID"].asInt().unwrapOr(0));
+    if (lid > 0 && metaLid != lid) return;
+
+    std::string savedHash = v["platformerSaveHash"].asString().unwrapOr("");
+    std::string liveHash = fmt::format("{:016x}", fnv1a64(save));
+    if (savedHash.empty() || savedHash != liveHash) {
+        log::info("DashReplay: plat-save hash mismatch for '{}' (draft={}, live={}); starting fresh without draft",
+            lname, savedHash, liveHash);
+        return;
+    }
+
+    auto draft = loadReplayFromFile(drpPath);
+    if (!draft) return;
+
+    m_activeReplay = std::move(*draft);
+    m_activeReplay.levelID = lid;
+    m_activeReplay.levelName = lname;
+    m_activeReplay.isPractice = 0;
+    m_activeReplay.isCompleted = 0;
+    m_activeReplay.flags |= kReplayFlagPlatformer;
+
+    m_platMark.valid = true;
+    m_platMark.fromOrigin = true;
+    m_platMark.step = static_cast<uint32_t>(v["step"].asInt().unwrapOr(m_activeReplay.totalSteps));
+    m_platMark.checkpointUID = static_cast<int32_t>(v["checkpointUID"].asInt().unwrapOr(0));
+    m_platMark.inputCount = m_activeReplay.inputs.size();
+    m_platMark.randomCount = m_activeReplay.randoms.size();
+    m_platMark.anchorCount = m_activeReplay.anchors.size();
+    m_platMark.stepScaleCount = m_activeReplay.stepScales.size();
+    m_platMark.spliceCount = m_activeReplay.checkpoints.size();
+    m_platMark.respawnedHere = false;
+    m_platMark.randActivations.clear();
+    if (v.contains("randActivations") && v["randActivations"].isArray()) {
+        for (auto const& pair : v["randActivations"].asArray().unwrap()) {
+            if (pair.isArray() && pair.asArray().unwrap().size() == 2) {
+                auto const& arr = pair.asArray().unwrap();
+                std::string kHex = arr[0].asString().unwrapOr("");
+                uint32_t cnt = static_cast<uint32_t>(arr[1].asInt().unwrapOr(0));
+                if (!kHex.empty()) {
+                    try {
+                        uint64_t k = std::stoull(kHex, nullptr, 16);
+                        m_platMark.randActivations[k] = cnt;
+                    } catch (...) {}
+                }
+            }
+        }
+    }
+
+    log::info("DashReplay: restored plat-save draft for '{}' at step {} (uid={}, inputs={}, priorSplices={})",
+        lname, m_platMark.step, m_platMark.checkpointUID, m_platMark.inputCount, m_platMark.spliceCount);
+}
+
+void ReplayManager::onPlayLayerAfterLoadPersistentCheckpoint(PlayLayer* pl) {
+    if (!pl || !pl->m_level || m_mode != ManagerMode::Recording) return;
+    if (!m_platMark.valid || !m_platMark.fromOrigin) return;
+
+    CheckpointObject* cp = pl->getLastCheckpoint();
+    if (!cp || cp->m_uniqueID != m_platMark.checkpointUID) {
+        log::warn("DashReplay: loaded persistent CP uid={} did not match draft uid={}; clearing draft watermark",
+            cp ? cp->m_uniqueID : 0, m_platMark.checkpointUID);
+        m_platMark = {};
+        m_platMark.fromOrigin = false;
+        return;
+    }
+
+    // If loadPersistentCheckpoint did not invoke PlayLayer::resetLevel() internally,
+    // arm the checkpoint respawn splice right away so recording begins cleanly from cp.
+    if (!m_platMark.respawnedHere) {
+        m_attemptSeed = generateFreshSeed();
+        m_perTriggerRng = true;
+        applyPlatformerCheckpointRollback(pl, cp);
+    }
+}
+
+PlatformerDraftInfo ReplayManager::getPlatformerDraftInfo(GJGameLevel* level) {
+    PlatformerDraftInfo info;
+    if (!level || !level->isPlatformer()) return info;
+    std::string platSave = level->m_platformerSave;
+    if (platSave.empty()) return info;
+
+    int32_t lid = level->m_levelID.value();
+    std::string lname = level->m_levelName;
+    auto metaPath = getPlatformerDraftMetaPath(lid, lname);
+    auto drpPath = getPlatformerDraftPath(lid, lname);
+
+    std::ifstream in(metaPath);
+    if (!in.is_open()) return info;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    auto parsed = matjson::parse(ss.str());
+    if (!parsed || !parsed.unwrap().isObject()) return info;
+    auto const& v = parsed.unwrap();
+
+    std::string savedHash = v["platformerSaveHash"].asString().unwrapOr("");
+    if (savedHash.empty() || savedHash != fmt::format("{:016x}", fnv1a64(platSave))) return info;
+
+    auto draft = loadReplayFromFile(drpPath);
+    if (!draft) return info;
+
+    info.valid = true;
+    info.durationSeconds = draft->durationSeconds;
+    info.spliceCount = static_cast<uint32_t>(draft->checkpoints.size());
+    info.inputCount = static_cast<uint32_t>(draft->inputs.size());
+    return info;
+}
+
 void ReplayManager::savePracticeClipIfBetter(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
+    bool isPlat = isPlatformerLevel(pl);
     if (m_activeReplay.isPractice ||
         m_activeReplay.levelID != pl->m_level->m_levelID.value() ||
         m_activeReplay.inputs.size() < 4 ||
-        m_activeReplay.maxPercent < 8 ||
         m_activeReplay.isCompleted) {
         return;
     }
 
     int32_t lid = m_activeReplay.levelID;
+    uint32_t effectiveSteps = (m_deathStep > 0) ? m_deathStep : m_stepIndex;
+
+    if (isPlat) {
+        // Platformer levels have no percentage; keep the longest clean stitched progress >= 5s
+        if (!m_platMark.fromOrigin || effectiveSteps < 240u * 5u) return;
+        auto it = m_bestPlatClipSteps.find(lid);
+        if (it != m_bestPlatClipSteps.end() && effectiveSteps < it->second) return;
+        auto pPath = getPracticeReplayPath(lid, m_activeReplay.levelName);
+        if (it == m_bestPlatClipSteps.end()) {
+            auto existing = loadReplayFromFile(pPath);
+            uint32_t existingSteps = (existing && !existing->isPractice) ? existing->totalSteps : 0;
+            m_bestPlatClipSteps[lid] = existingSteps;
+            if (effectiveSteps < existingSteps) return;
+        }
+        m_activeReplay.totalSteps = effectiveSteps;
+        m_activeReplay.durationSeconds = static_cast<float>(effectiveSteps) / 240.0f;
+        if (saveReplayToFile(m_activeReplay, pPath)) {
+            m_bestPlatClipSteps[lid] = effectiveSteps;
+        }
+        return;
+    }
+
+    if (m_activeReplay.maxPercent < 8) return;
+
     auto it = m_bestPracticePct.find(lid);
     if (it != m_bestPracticePct.end() && m_activeReplay.maxPercent < it->second) {
         return; // Fast in-memory reject: zero disk I/O on non-PB resets
@@ -526,7 +1027,6 @@ void ReplayManager::savePracticeClipIfBetter(PlayLayer* pl) {
         }
     }
 
-    uint32_t effectiveSteps = (m_deathStep > 0) ? m_deathStep : m_stepIndex;
     m_activeReplay.totalSteps = effectiveSteps;
     m_activeReplay.durationSeconds = static_cast<float>(effectiveSteps) / 240.0f;
     if (saveReplayToFile(m_activeReplay, pPath)) {
@@ -538,25 +1038,36 @@ void ReplayManager::onPlayLayerComplete(PlayLayer* pl) {
     if (!pl || !pl->m_level) return;
 
     if (m_mode == ManagerMode::Recording) {
-        if (!m_activeReplay.isPractice && isCleanZeroPercentAttempt(pl)) {
+        bool isPlat = isPlatformerLevel(pl);
+        bool eligible = !m_activeReplay.isPractice && isCleanZeroPercentAttempt(pl) && (!isPlat || m_platMark.fromOrigin);
+        if (eligible) {
             m_activeReplay.isCompleted = 1;
             m_activeReplay.maxPercent = 100;
             m_activeReplay.totalSteps = m_stepIndex;
             m_activeReplay.durationSeconds = static_cast<float>(m_stepIndex) / 240.0f;
+            if (isPlat) {
+                m_activeReplay.flags |= kReplayFlagPlatformer;
+            }
             auto path = getCompletionReplayPath(m_activeReplay.levelID, m_activeReplay.levelName);
             if (saveReplayToFile(m_activeReplay, path)) {
                 m_lastAttemptSavedCompletion = true;
+                if (isPlat) {
+                    deletePlatformerDraft(m_activeReplay.levelID, m_activeReplay.levelName);
+                }
                 saveLevelCacheForItem(pl->m_level, m_activeReplay.levelID, m_activeReplay.levelName);
-                log::info("DashReplay: saved completion replay for '{}' ({} inputs, CBF={}, attempt={}, {} items, {} random activations, {} anchors)",
+                log::info("DashReplay: saved completion replay for '{}' ({} inputs, plat={}, splices={}, CBF={}, attempt={}, {} items, {} random activations, {} anchors)",
                     m_activeReplay.levelName,
                     m_activeReplay.inputs.size(),
+                    isPlat ? 1 : 0,
+                    m_activeReplay.checkpoints.size(),
                     m_activeReplay.wasCBFActive,
                     m_activeReplay.attemptNumber,
                     m_activeReplay.itemCounts.size(),
                     m_randomsReplayed,
                     m_activeReplay.anchors.size());
-                appendHistory("record", "completion", fmt::format("\"inputs\":{},\"cbf\":{},\"attempt\":{},\"items\":{},\"rand\":{}",
-                    m_activeReplay.inputs.size(), m_activeReplay.wasCBFActive, m_activeReplay.attemptNumber,
+                appendHistory("record", "completion", fmt::format("\"inputs\":{},\"plat\":{},\"splices\":{},\"cbf\":{},\"attempt\":{},\"items\":{},\"rand\":{}",
+                    m_activeReplay.inputs.size(), isPlat ? 1 : 0, m_activeReplay.checkpoints.size(),
+                    m_activeReplay.wasCBFActive, m_activeReplay.attemptNumber,
                     m_activeReplay.itemCounts.size(), m_randomsReplayed));
                 if (Mod::get()->getSettingValue<bool>("auto-queue-completions")) {
                     enqueueLevel(pl->m_level, m_activeReplay);
@@ -602,11 +1113,21 @@ void ReplayManager::onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player
     }
 }
 
-void ReplayManager::onPlayLayerQuit(PlayLayer* pl) {
+void ReplayManager::onPlayLayerBeforeQuit(PlayLayer* pl) {
     if (m_mode == ManagerMode::Recording) {
         if (pl && isCleanZeroPercentAttempt(pl)) {
             savePracticeClipIfBetter(pl);
         }
+        // Keep m_activeReplay and m_platMark alive until AFTER PlayLayer::onQuit() finishes,
+        // because PlayLayer::onQuit() calls PlayLayer::writePersistentSave() at +0x10!
+    } else if (m_mode == ManagerMode::Rendering || m_mode == ManagerMode::Verifying) {
+        cancelActiveTask(pl);
+    }
+}
+
+void ReplayManager::onPlayLayerAfterQuit(PlayLayer* pl) {
+    (void)pl;
+    if (m_mode == ManagerMode::Recording) {
         // Clear any pending warm-up retry task if the user exited PlayLayer mid-respawn.
         // Do NOT clear m_queueRunning while a finished queued export is still muxing MP4 in the background!
         m_hasPendingTask = false;
@@ -615,16 +1136,16 @@ void ReplayManager::onPlayLayerQuit(PlayLayer* pl) {
         }
         setCBFSoftDisabled(false);
         m_activeReplay.clear();
+        m_platMark = {};
         m_stepIndex = 0;
         m_deathStep = 0;
-    } else if (m_mode == ManagerMode::Rendering || m_mode == ManagerMode::Verifying) {
-        cancelActiveTask(pl);
     }
 }
 
 void ReplayManager::onTogglePracticeMode(bool practiceMode) {
     if (practiceMode && m_mode == ManagerMode::Recording) {
         m_activeReplay.isPractice = 1;
+        m_platMark.fromOrigin = false;
     }
 }
 
@@ -731,6 +1252,12 @@ void ReplayManager::onLiveButton(GJBaseGameLayer* bgl, bool down, int button, bo
     InputEvent ev;
     ev.step = m_stepIndex;
     ev.subFrac = subFrac;
+    // Guarantee any live input delivered between checkpoint respawn (resetLevel) and the
+    // first post-respawn physics tick lands strictly AFTER the splice boundary (step + 1).
+    if (m_platMark.valid && m_platMark.respawnedHere && ev.step <= m_platMark.step) {
+        ev.step = m_platMark.step + 1;
+        ev.subFrac = 0.0f;
+    }
     ev.button = static_cast<uint8_t>(button);
     ev.down = down ? 1 : 0;
     ev.isPlayer1 = isPlayer1 ? 1 : 0;
@@ -996,7 +1523,7 @@ uint32_t ReplayManager::firstPressStep() const {
 }
 
 bool ReplayManager::tryWarmupRetry(PlayLayer* pl) {
-    if (!pl || m_warmupRetries >= 3) return false;
+    if (!pl || m_warmupRetries >= 3 || m_spliceCursor > 0) return false;
     uint32_t fp = firstPressStep();
     if (m_stepIndex >= fp) return false; // a real click already happened -> genuine desync
 
@@ -1302,15 +1829,18 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
     s.totalExpectedSteps = m_activeReplay.totalSteps;
 
     bool wasCBF = (m_activeReplay.wasCBFActive != 0);
+    bool isPlat = (m_activeReplay.flags & kReplayFlagPlatformer) != 0;
+    size_t totalSplices = m_activeReplay.checkpoints.size();
+    size_t splicesApplied = m_spliceCursor;
     uint32_t deathStep = m_stepIndex;
     uint32_t firstPress = firstPressStep();
     appendHistory("dry-run", died ? "fail" : "pass", fmt::format(
-        "\"step\":{},\"total\":{},\"firstPress\":{},\"drift\":{:.2f},\"corr\":{},\"soft\":{},\"cbf\":{},\"rand\":{},\"warmups\":{},\"state\":\"{}\"",
+        "\"step\":{},\"total\":{},\"firstPress\":{},\"drift\":{:.2f},\"corr\":{},\"soft\":{},\"cbf\":{},\"plat\":{},\"splices\":{},\"rand\":{},\"warmups\":{},\"state\":\"{}\"",
         deathStep, s.totalExpectedSteps, firstPress == std::numeric_limits<uint32_t>::max() ? 0u : firstPress,
-        s.maxDriftPx, m_desyncCorrections, m_softCorrections, wasCBF ? 1 : 0, s.randomsReplayed, m_warmupRetries, m_restoreLog));
-    log::info("DashReplay: dry-run {} at step {}/{} (drift {:.2f}px, {} corrections, CBF={}, warmups={}, {})",
+        s.maxDriftPx, m_desyncCorrections, m_softCorrections, wasCBF ? 1 : 0, isPlat ? 1 : 0, splicesApplied, s.randomsReplayed, m_warmupRetries, m_restoreLog));
+    log::info("DashReplay: dry-run {} at step {}/{} (drift {:.2f}px, {} corrections, CBF={}, plat={}, splices={}/{}, warmups={}, {})",
         died ? "FAILED" : "PASSED", deathStep, s.totalExpectedSteps, s.maxDriftPx, m_desyncCorrections,
-        wasCBF ? 1 : 0, m_warmupRetries, m_restoreLog);
+        wasCBF ? 1 : 0, isPlat ? 1 : 0, splicesApplied, totalSplices, m_warmupRetries, m_restoreLog);
     setCBFSoftDisabled(false);
     m_mode = ManagerMode::Recording;
     m_wasPausedInReplay = false;
@@ -1329,18 +1859,23 @@ void ReplayManager::finishVerification(PlayLayer* pl, bool died) {
         verdict = "<cr>FAILED — Desynced before end! Recommend DashRec backup</c>";
     }
 
+    std::string spliceNote = isPlat
+        ? fmt::format("\nPlatformer checkpoint splices: {}/{}", splicesApplied, totalSplices)
+        : std::string();
+
     std::string body = fmt::format(
         "{}\n\n"
         "Steps verified: {} / {}\n"
         "Max drift: <cy>{:.2f} px</c> ({} anchors)\n"
         "Desync Guard corrections: {}\n"
-        "Random trigger activations: {} | CBF: {}{}",
+        "Random trigger activations: {} | CBF: {}{}{}",
         verdict,
         s.stepsReplayed, s.totalExpectedSteps,
         s.maxDriftPx, s.anchorsChecked,
         m_desyncCorrections,
         s.randomsReplayed,
         wasCBF ? "Yes" : "No",
+        spliceNote,
         m_warmupRetries > 0 ? fmt::format("\n<cy>Attempt-1 death skipped ({} warm-up retry)</c>", m_warmupRetries) : std::string()
     );
 
@@ -1901,9 +2436,10 @@ void ReplayManager::appendDriftLog(std::string const& line) {
     std::ofstream out(path, m_driftLogReset ? (std::ios::out | std::ios::trunc) : (std::ios::out | std::ios::app));
     if (!out.is_open()) return;
     if (m_driftLogReset) {
-        out << fmt::format("# {} replay of '{}' (id {}) CBF={} totalSteps={} anchors={} inputs={}\n",
+        out << fmt::format("# {} replay of '{}' (id {}) CBF={} plat={} splices={} totalSteps={} anchors={} inputs={}\n",
             m_mode == ManagerMode::Rendering ? "export" : "dry-run", m_activeReplay.levelName, m_activeReplay.levelID,
-            m_activeReplay.wasCBFActive, m_activeReplay.totalSteps, m_activeReplay.anchors.size(), m_activeReplay.inputs.size());
+            m_activeReplay.wasCBFActive, (m_activeReplay.flags & kReplayFlagPlatformer) ? 1 : 0,
+            m_activeReplay.checkpoints.size(), m_activeReplay.totalSteps, m_activeReplay.anchors.size(), m_activeReplay.inputs.size());
         m_driftLogReset = false;
     }
     out << line << "\n";

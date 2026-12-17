@@ -44,6 +44,28 @@ struct QueueRunRecord {
     std::string detail;
 };
 
+struct PlatformerDraftInfo {
+    bool valid = false;
+    float durationSeconds = 0.0f;
+    uint32_t spliceCount = 0;
+    uint32_t inputCount = 0;
+};
+
+struct PlatformerWatermark {
+    bool valid = false;             // At least one platformer checkpoint activated in this run
+    bool fromOrigin = false;        // Run started cleanly from step 0 (or resumed a verified plat-save draft)
+    uint32_t step = 0;              // m_stepIndex at PlayLayer::processCheckpoints()
+    int32_t checkpointUID = 0;      // CheckpointObject::m_uniqueID
+    size_t inputCount = 0;          // m_activeReplay.inputs.size() at watermark
+    size_t randomCount = 0;         // m_activeReplay.randoms.size() at watermark
+    size_t anchorCount = 0;         // m_activeReplay.anchors.size() at watermark
+    size_t stepScaleCount = 0;      // m_activeReplay.stepScales.size() at watermark
+    size_t spliceCount = 0;         // m_activeReplay.checkpoints.size() BEFORE this checkpoint's splice
+    bool respawnedHere = false;     // True once player died/respawned or resumed plat-save at this watermark
+    uint64_t activeSegmentSeed = 0; // RNG seed for the active attempt starting from this checkpoint
+    std::unordered_map<uint64_t, uint32_t> randActivations;
+};
+
 class ReplayManager {
 public:
     static ReplayManager& get();
@@ -53,6 +75,9 @@ public:
     bool hasPendingTask() const { return m_hasPendingTask; }
     bool isInjectingInput() const { return m_injectingInput; }
     bool isSplittingSubstep() const { return m_splittingSubstep; }
+    bool isInSilentCheckpointSync() const { return m_inSilentCheckpointSync; }
+    bool shouldSkipPersistentCheckpointLoad(PlayLayer* pl) const;
+    static PlatformerDraftInfo getPlatformerDraftInfo(GJGameLevel* level);
 
     // Queue an export or dry-run verify before entering PlayLayer (via LevelInfoLayer::onPlay when available)
     void requestRenderForLevel(GJGameLevel* level, ReplayData replay, LevelInfoLayer* levelInfo = nullptr);
@@ -80,9 +105,15 @@ public:
     // Lifecycle hooks called from Hooks.cpp
     void onPlayLayerBeforeReset(PlayLayer* pl);
     void onPlayLayerReset(PlayLayer* pl);
+    void onPlayLayerResetFromStart(PlayLayer* pl);
+    void onPlayLayerProcessCheckpoints(PlayLayer* pl, CheckpointObject* prevCP, CheckpointGameObject* activating);
+    void onPlayLayerBeforeLoadPersistentCheckpoint(PlayLayer* pl, std::string const& save);
+    void onPlayLayerAfterLoadPersistentCheckpoint(PlayLayer* pl);
+    void onPlayLayerWritePersistentSave(PlayLayer* pl);
     void onPlayLayerComplete(PlayLayer* pl);
     void onPlayLayerDestroyPlayer(PlayLayer* pl, PlayerObject* player);
-    void onPlayLayerQuit(PlayLayer* pl);
+    void onPlayLayerBeforeQuit(PlayLayer* pl);
+    void onPlayLayerAfterQuit(PlayLayer* pl);
     void onTogglePracticeMode(bool practiceMode);
 
     // Physics / Input / RNG hooks
@@ -131,6 +162,11 @@ private:
     void logDeathContext(PlayLayer* pl, char const* why);
     uint32_t firstPressStep() const;
     void savePracticeClipIfBetter(PlayLayer* pl);
+    void applyPlatformerCheckpointRollback(PlayLayer* pl, CheckpointObject* cp);
+    void recordCurrentlyHeldButtonsAfterRespawn(PlayLayer* pl, uint32_t targetStep);
+    void performSilentCheckpointSync(PlayLayer* pl, CheckpointSpliceEvent const& sp);
+    void savePlatformerDraft(PlayLayer* pl);
+    void deletePlatformerDraft(int32_t levelID, std::string const& levelName) const;
     void ensureQueueLoaded();
     void saveQueueToDisk() const;
     void saveLevelCacheForItem(GJGameLevel* level, int32_t levelID, std::string const& levelName) const;
@@ -156,13 +192,17 @@ private:
     size_t m_randomCursor = 0;
     size_t m_anchorCursor = 0;
     size_t m_stepScaleCursor = 0;
+    size_t m_spliceCursor = 0;
     bool m_injectingInput = false;
     bool m_splittingSubstep = false;
     bool m_useSubstepReplay = false;
     bool m_inVanillaHalfTick = false;
     bool m_hadInputThisStep = false;
+    bool m_inSilentCheckpointSync = false;
     uint32_t m_deathStep = 0;
     std::unordered_map<int32_t, uint8_t> m_bestPracticePct;
+    std::unordered_map<int32_t, uint32_t> m_bestPlatClipSteps;
+    PlatformerWatermark m_platMark;
 
     // CBF restore state
     bool m_cbfWasSoftDisabled = false;

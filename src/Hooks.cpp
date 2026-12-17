@@ -325,14 +325,33 @@ private:
         m_mainLayer->addChild(scanText);
 
         // Saved replay info line
+        auto platDraft = ReplayManager::getPlatformerDraftInfo(level);
+        bool isPlat = level->isPlatformer();
+
         std::string statusLine;
         if (m_completion) {
+            if (isPlat || (m_completion->flags & kReplayFlagPlatformer)) {
+                statusLine = fmt::format(
+                    "Saved Completion: {} | {} inputs | {} CP splices",
+                    formatDurationMinSec(m_completion->durationSeconds),
+                    m_completion->inputs.size(),
+                    m_completion->checkpoints.size()
+                );
+            } else {
+                statusLine = fmt::format(
+                    "Saved Completion: {:.1f}s | {} clicks | attempt #{} | CBF: {}",
+                    m_completion->durationSeconds,
+                    m_completion->inputs.size(),
+                    m_completion->attemptNumber,
+                    m_completion->wasCBFActive ? "Yes" : "No"
+                );
+            }
+        } else if (platDraft.valid) {
             statusLine = fmt::format(
-                "Saved Completion: {:.1f}s | {} clicks | attempt #{} | CBF: {}",
-                m_completion->durationSeconds,
-                m_completion->inputs.size(),
-                m_completion->attemptNumber,
-                m_completion->wasCBFActive ? "Yes" : "No"
+                "Plat Save Draft: {} | {} inputs | {} CP splices (linked!)",
+                formatDurationMinSec(platDraft.durationSeconds),
+                platDraft.inputCount,
+                platDraft.spliceCount
             );
         } else {
             statusLine = "No completion recorded yet. Beat this level in Normal Mode to auto-save!";
@@ -341,19 +360,30 @@ private:
         auto* compLabel = CCLabelBMFont::create(statusLine.c_str(), "chatFont.fnt");
         compLabel->limitLabelWidth(380.f, 0.72f, 0.35f);
         compLabel->setPosition({size.width / 2.f, 140.f});
-        compLabel->setColor(m_completion ? ccColor3B{130, 255, 160} : ccColor3B{215, 215, 215});
+        compLabel->setColor(m_completion ? ccColor3B{130, 255, 160} : (platDraft.valid ? ccColor3B{140, 225, 255} : ccColor3B{215, 215, 215}));
         m_mainLayer->addChild(compLabel);
 
         std::string pracLine;
         if (m_completion) {
             pracLine = "Dry-Run Verify fast-checks your Saved Completion; + Queue batches exports for later.";
         } else if (m_practice) {
-            pracLine = fmt::format(
-                "Dry-Run Clip: {}% Normal 0% run ({:.1f}s, {} clicks) — Ready to verify!",
-                m_practice->maxPercent,
-                m_practice->durationSeconds,
-                m_practice->inputs.size()
-            );
+            if (isPlat || (m_practice->flags & kReplayFlagPlatformer)) {
+                pracLine = fmt::format(
+                    "Dry-Run Clip: Platformer {} ({} inputs, {} splices) — Ready to verify!",
+                    formatDurationMinSec(m_practice->durationSeconds),
+                    m_practice->inputs.size(),
+                    m_practice->checkpoints.size()
+                );
+            } else {
+                pracLine = fmt::format(
+                    "Dry-Run Clip: {}% Normal 0% run ({:.1f}s, {} clicks) — Ready to verify!",
+                    m_practice->maxPercent,
+                    m_practice->durationSeconds,
+                    m_practice->inputs.size()
+                );
+            }
+        } else if (isPlat) {
+            pracLine = "Platformer checkpoints & plat save auto-stitch seamlessly (failed retries dropped).";
         } else {
             pracLine = "Dry-Run Clip: Play >= 8% in Normal Mode (from 0%) to enable fast verification.";
         }
@@ -499,7 +529,11 @@ private:
         }
         std::optional<ReplayData> target = m_completion ? m_completion : m_practice;
         if (!target) {
-            FLAlertLayer::create("DashReplay", "Play at least 8% in Normal Mode (from 0%) first so DashReplay has a segment to verify.", "OK")->show();
+            FLAlertLayer::create("DashReplay",
+                m_level->isPlatformer()
+                    ? "Play at least 5 seconds in Normal Mode first so DashReplay has a Platformer segment to verify."
+                    : "Play at least 8% in Normal Mode (from 0%) first so DashReplay has a segment to verify.",
+                "OK")->show();
             return;
         }
         if (m_level->m_levelString.empty()) {
@@ -622,10 +656,57 @@ class $modify(DRPlayerObject, PlayerObject) {
 };
 
 class $modify(DRPlayLayer, PlayLayer) {
+    struct Fields {
+        bool m_suppressPersistentSave = false;
+    };
+
     void resetLevel() {
-        ReplayManager::get().onPlayLayerBeforeReset(this);
+        auto& mgr = ReplayManager::get();
+        if (mgr.isInSilentCheckpointSync()) {
+            PlayLayer::resetLevel();
+            return;
+        }
+        if (mgr.hasPendingTask() || mgr.isReplaying()) {
+            m_fields->m_suppressPersistentSave = true;
+        }
+        mgr.onPlayLayerBeforeReset(this);
         PlayLayer::resetLevel();
-        ReplayManager::get().onPlayLayerReset(this);
+        mgr.onPlayLayerReset(this);
+        if (mgr.isReplaying()) {
+            m_fields->m_suppressPersistentSave = true;
+        }
+    }
+
+    void resetLevelFromStart() {
+        ReplayManager::get().onPlayLayerResetFromStart(this);
+        PlayLayer::resetLevelFromStart();
+    }
+
+    void processCheckpoints() {
+        auto* prevCP = this->getLastCheckpoint();
+        auto* activating = this->m_activatedCheckpoint;
+        PlayLayer::processCheckpoints();
+        ReplayManager::get().onPlayLayerProcessCheckpoints(this, prevCP, activating);
+    }
+
+    void loadPersistentCheckpoint(std::string& save) {
+        auto& mgr = ReplayManager::get();
+        if (mgr.shouldSkipPersistentCheckpointLoad(this)) {
+            m_fields->m_suppressPersistentSave = true;
+            return;
+        }
+        mgr.onPlayLayerBeforeLoadPersistentCheckpoint(this, save);
+        PlayLayer::loadPersistentCheckpoint(save);
+        mgr.onPlayLayerAfterLoadPersistentCheckpoint(this);
+    }
+
+    void writePersistentSave() {
+        if (m_fields->m_suppressPersistentSave || ReplayManager::get().isReplaying() || ReplayManager::get().hasPendingTask()) {
+            // Never overwrite or wipe the player's live plat save during Dry-Run Verify or Export Video!
+            return;
+        }
+        PlayLayer::writePersistentSave();
+        ReplayManager::get().onPlayLayerWritePersistentSave(this);
     }
 
     void togglePracticeMode(bool practiceMode) {
@@ -634,10 +715,27 @@ class $modify(DRPlayLayer, PlayLayer) {
     }
 
     void levelComplete() {
-        bool wasVerifying = (ReplayManager::get().mode() == ManagerMode::Verifying);
-        ReplayManager::get().onPlayLayerComplete(this);
+        auto& mgr = ReplayManager::get();
+        bool wasVerifying = (mgr.mode() == ManagerMode::Verifying);
+        bool wasRendering = (mgr.mode() == ManagerMode::Rendering);
+        mgr.onPlayLayerComplete(this);
         if (wasVerifying) {
             // Do not trigger real completion popup/rewards during Dry-Run Verify
+            return;
+        }
+        if (wasRendering && m_level && m_level->isPlatformer()) {
+            // Preserve any active plat save on m_level during offline export (PlayLayer::levelComplete clears it)
+            std::string savedPlat = m_level->m_platformerSave;
+            std::string savedReplay = m_level->m_platformerSaveReplay;
+            int savedVer = m_level->m_platformerSaveLevelVersion;
+            int savedFmt = m_level->m_platformerSaveFormatVersion;
+            PlayLayer::levelComplete();
+            if (!savedPlat.empty()) {
+                m_level->m_platformerSave = std::move(savedPlat);
+                m_level->m_platformerSaveReplay = std::move(savedReplay);
+                m_level->m_platformerSaveLevelVersion = savedVer;
+                m_level->m_platformerSaveFormatVersion = savedFmt;
+            }
             return;
         }
         PlayLayer::levelComplete();
@@ -652,8 +750,10 @@ class $modify(DRPlayLayer, PlayLayer) {
     }
 
     void onQuit() {
-        ReplayManager::get().onPlayLayerQuit(this);
+        auto& mgr = ReplayManager::get();
+        mgr.onPlayLayerBeforeQuit(this);
         PlayLayer::onQuit();
+        mgr.onPlayLayerAfterQuit(this);
     }
 };
 

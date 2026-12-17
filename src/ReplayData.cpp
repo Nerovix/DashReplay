@@ -10,7 +10,7 @@ namespace dashreplay {
 
 namespace {
 constexpr uint32_t kReplayMagic = 0x50525244; // 'DRRP'
-constexpr uint32_t kReplayVersion = 3;
+constexpr uint32_t kReplayVersion = 4;
 constexpr uint32_t kReplayMinVersion = 1;
 
 std::string sanitizeKey(int32_t levelID, std::string const& levelName) {
@@ -65,6 +65,14 @@ std::filesystem::path getCompletionReplayPath(int32_t levelID, std::string const
 
 std::filesystem::path getPracticeReplayPath(int32_t levelID, std::string const& levelName) {
     return getReplayDir() / (sanitizeKey(levelID, levelName) + "_practice.drp");
+}
+
+std::filesystem::path getPlatformerDraftPath(int32_t levelID, std::string const& levelName) {
+    return getReplayDir() / (sanitizeKey(levelID, levelName) + "_plat_draft.drp");
+}
+
+std::filesystem::path getPlatformerDraftMetaPath(int32_t levelID, std::string const& levelName) {
+    return getReplayDir() / (sanitizeKey(levelID, levelName) + "_plat_draft.json");
 }
 
 bool saveReplayToFile(ReplayData const& replay, std::filesystem::path const& path) {
@@ -126,6 +134,12 @@ bool saveReplayToFile(ReplayData const& replay, std::filesystem::path const& pat
     writePod(out, scaleCount);
     if (scaleCount > 0) {
         out.write(reinterpret_cast<char const*>(replay.stepScales.data()), scaleCount * sizeof(StepScaleEvent));
+    }
+
+    uint32_t cpCount = static_cast<uint32_t>(replay.checkpoints.size());
+    writePod(out, cpCount);
+    if (cpCount > 0) {
+        out.write(reinterpret_cast<char const*>(replay.checkpoints.data()), cpCount * sizeof(CheckpointSpliceEvent));
     }
 
     out.flush();
@@ -243,6 +257,16 @@ std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path) 
             if (!std::isfinite(s.totalFactor) || s.totalFactor <= 0.0f || s.totalFactor > 4.0f) {
                 s.totalFactor = 1.0f;
             }
+        }
+    }
+
+    if (version >= 4 && remainingBytes() >= sizeof(uint32_t)) {
+        uint32_t cpCount = 0;
+        if (!readPod(in, cpCount) || cpCount > 100'000) return std::nullopt;
+        if (static_cast<uint64_t>(cpCount) * sizeof(CheckpointSpliceEvent) > remainingBytes()) return std::nullopt;
+        replay.checkpoints.resize(cpCount);
+        if (cpCount > 0 && !in.read(reinterpret_cast<char*>(replay.checkpoints.data()), cpCount * sizeof(CheckpointSpliceEvent))) {
+            return std::nullopt;
         }
     }
 

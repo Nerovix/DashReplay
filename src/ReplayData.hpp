@@ -45,16 +45,24 @@ struct StepScaleEvent {
     float totalFactor = 1.0f; // Total PlayerObject::update delta factor on this step (e.g. >1.0 under macOS CBF negative-fmod)
 };
 
+struct CheckpointSpliceEvent {
+    uint32_t step = 0;         // 240Hz step index at PlayLayer::processCheckpoints()
+    int32_t checkpointUID = 0; // CheckpointGameObject::m_uniqueID / CheckpointObject::m_uniqueID
+    uint64_t segmentSeed = 0;  // Deterministic RNG seed used by the winning segment after respawning here
+};
+
 static_assert(sizeof(InputEvent) == 12 && std::is_trivially_copyable_v<InputEvent>, "InputEvent ABI mismatch");
 static_assert(sizeof(RandomEvent) == 12 && std::is_trivially_copyable_v<RandomEvent>, "RandomEvent ABI mismatch");
 static_assert(sizeof(PhysicsAnchor) == 40 && std::is_trivially_copyable_v<PhysicsAnchor>, "PhysicsAnchor ABI mismatch");
 static_assert(sizeof(StepScaleEvent) == 8 && std::is_trivially_copyable_v<StepScaleEvent>, "StepScaleEvent ABI mismatch");
+static_assert(sizeof(CheckpointSpliceEvent) == 16 && std::is_trivially_copyable_v<CheckpointSpliceEvent>, "CheckpointSpliceEvent ABI mismatch");
 
 // ReplayData::flags bits (format v2+)
 constexpr uint32_t kReplayFlagPerTriggerRng  = 1u << 0; // Random triggers reseeded per (trigger, activation)
 constexpr uint32_t kReplayFlagHasAttemptState = 1u << 1; // attemptNumber / persistent items captured
 constexpr uint32_t kReplayFlagTrueSubstepPos = 1u << 2; // Anchors record live getPosition() (frame-drop invariant)
 constexpr uint32_t kReplayFlagHasStepScales  = 1u << 3; // v3 stepScales table present (exact CBF substep total factor)
+constexpr uint32_t kReplayFlagPlatformer     = 1u << 4; // v4 Platformer mode replay (supports checkpoint splice boundaries)
 
 struct ReplayData {
     int32_t levelID = 0;
@@ -81,6 +89,7 @@ struct ReplayData {
     std::vector<RandomEvent> randoms;
     std::vector<PhysicsAnchor> anchors;
     std::vector<StepScaleEvent> stepScales;
+    std::vector<CheckpointSpliceEvent> checkpoints;
 
     void clear() {
         rngSeed = 0;
@@ -99,12 +108,15 @@ struct ReplayData {
         randoms.clear();
         anchors.clear();
         stepScales.clear();
+        checkpoints.clear();
     }
 };
 
 std::filesystem::path getReplayDir();
 std::filesystem::path getCompletionReplayPath(int32_t levelID, std::string const& levelName);
 std::filesystem::path getPracticeReplayPath(int32_t levelID, std::string const& levelName);
+std::filesystem::path getPlatformerDraftPath(int32_t levelID, std::string const& levelName);
+std::filesystem::path getPlatformerDraftMetaPath(int32_t levelID, std::string const& levelName);
 
 bool saveReplayToFile(ReplayData const& replay, std::filesystem::path const& path);
 std::optional<ReplayData> loadReplayFromFile(std::filesystem::path const& path);
